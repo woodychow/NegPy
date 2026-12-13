@@ -97,38 +97,95 @@ def _read_ir_from_extra_page(file_path: str, main_h: int, main_w: int) -> Option
     return None
 
 
+_SCANNER_EXIF_TOKENS = (
+    "vuescan",
+    "hamrick",
+    "silverfast",
+    "lasersoft",
+    "nikon",
+    "coolscan",
+    "ls-40",
+    "ls-50",
+    "ls-4000",
+    "ls-5000",
+    "ls-8000",
+    "ls-9000",
+    "plustek",
+    "opticfilm",
+    "minolta",
+    "dimage",
+    "epson",
+    "hasselblad",
+    "flextight",
+    "imacon",
+    "reflecta",
+    "pacific image",
+    "cyberview",
+    "noritsu",
+    "pakon",
+)
+
+
+def _has_continuous_ir_signal(plane: np.ndarray) -> bool:
+    """Return True when a 4th plane carries continuous optical transmittance rather than an alpha mask."""
+    h, w = plane.shape[:2]
+    step = max(1, min(h, w) // 128)
+    sub = normalize_ir_to_float32(np.ascontiguousarray(plane[::step, ::step]))
+    if sub.size < 16 or int(np.unique(sub).size) < 32:
+        return False
+    interior_frac = float(((sub > 0.01) & (sub < 0.99)).mean())
+    std = float(sub.std())
+    return interior_frac >= 0.50 and 0.002 <= std <= 0.45
+
+
 def _extract_ir_from_extrasamples(file_path: str, img: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """Inspects ExtraSamples; returns (rgb, ir_or_none).
 
     Convention:
-    - ExtraSamples[0] == 0 (UNSPECIFIED) → 4th plane is IR.
-    - ExtraSamples[0] in (1, 2) (associated/unassociated alpha) → drop as alpha.
-    - ExtraSamples tag missing → treat 4th plane as IR. Many scanner stacks (Nikon
-      Coolscan via Nikon Scan, some VueScan profiles) emit 4-sample TIFFs without
-      tagging the extra plane. A trailing alpha channel from a scanner is
-      vanishingly rare; IR is the overwhelmingly common case.
+    - ExtraSamples[0] == 0 (UNSPECIFIED) or missing → 4th plane is IR.
+    - ExtraSamples[0] in (1, 2) (associated/unassociated alpha) → drop as alpha, EXCEPT when
+      the file is a >=16-bit 4-sample RGB TIFF from a known film scanner/driver (e.g. VueScan
+      writing ASSOCALPHA=1 or Windows WIC rewriting UNASSALPHA=2 onto Coolscan RGBI TIFFs)
+      whose 4th channel contains continuous optical transmittance rather than opacity.
     """
     if img.ndim != 3 or img.shape[2] != 4:
         return img, None
 
     extrasamples_kind: Optional[int] = None
     tag_present = False
+    is_16bit_rgb4 = False
+    has_scanner_tag = False
     try:
         with tifffile.TiffFile(file_path) as tif:
             page = tif.pages[0]
+            page_dtype = np.dtype(getattr(page, "dtype", img.dtype))
+            spp = int(getattr(page, "samplesperpixel", 0))
+            photometric = int(getattr(page, "photometric", 2))
+            is_16bit_rgb4 = spp == 4 and photometric == 2 and page_dtype.itemsize >= 2
             tags = getattr(page, "tags", None)
-            tag = tags.get("ExtraSamples") if tags is not None else None
-            if tag is not None and tag.value is not None:
-                tag_present = True
-                val = tag.value
-                if isinstance(val, (tuple, list, np.ndarray)):
-                    extrasamples_kind = int(val[0]) if len(val) > 0 else None
-                else:
-                    extrasamples_kind = int(val)
+            if tags is not None:
+                tag = tags.get("ExtraSamples")
+                if tag is not None and tag.value is not None:
+                    tag_present = True
+                    val = tag.value
+                    if isinstance(val, (tuple, list, np.ndarray)):
+                        extrasamples_kind = int(val[0]) if len(val) > 0 else None
+                    else:
+                        extrasamples_kind = int(val)
+                meta_parts = []
+                for tname in ("Make", "Model", "Software", "HostComputer", "ImageDescription"):
+                    t_obj = tags.get(tname)
+                    if t_obj is not None and t_obj.value is not None:
+                        meta_parts.append(str(t_obj.value).lower())
+                if meta_parts:
+                    joined = " ".join(meta_parts)
+                    has_scanner_tag = any(tok in joined for tok in _SCANNER_EXIF_TOKENS)
     except Exception as e:
         logger.warning(f"Failed to read ExtraSamples tag from {file_path}: {e}")
 
     is_ir = extrasamples_kind == 0 or not tag_present
+    if not is_ir and extrasamples_kind in (1, 2) and is_16bit_rgb4 and has_scanner_tag:
+        is_ir = _has_continuous_ir_signal(img[:, :, 3])
     if is_ir:
         return np.ascontiguousarray(img[:, :, :3]), normalize_ir_to_float32(img[:, :, 3])
     return np.ascontiguousarray(img[:, :, :3]), None

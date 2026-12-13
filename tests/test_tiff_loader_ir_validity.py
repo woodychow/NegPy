@@ -240,3 +240,54 @@ def test_export_source_cache_keys_on_ir_toggle(tmp_path) -> None:
 
     assert proc._load_source_f32(rgb_path, off)[1] is None
     assert proc._load_source_f32(rgb_path, on)[1] is not None
+
+
+@pytest.mark.parametrize(
+    "extrasample,extratags",
+    [
+        ("assocalpha", [(271, "s", 0, "Plustek", True), (305, "s", 0, "VueScan 9 x64 (9.7.99)", True)]),
+        ("unassalpha", [(271, "s", 0, "Nikon", True), (272, "s", 0, "LS-8000", True)]),
+    ],
+)
+def test_16bit_scanner_rgbi_with_alpha_extrasamples_recovers_continuous_ir(tmp_path, extrasample, extratags) -> None:
+    rng = np.random.default_rng(42)
+    rgb = rng.integers(8000, 52000, size=(32, 32, 3), dtype=np.uint16)
+    ir = rng.integers(24000, 48000, size=(32, 32, 1), dtype=np.uint16)
+    ir[10:12, 14:16, 0] = 6000
+    path = tmp_path / f"scan_{extrasample}.tif"
+    tifffile.imwrite(path, np.concatenate([rgb, ir], axis=2), photometric="rgb", extrasamples=[extrasample], extratags=extratags)
+
+    _, metadata = TiffLoader().load(str(path), linear_raw=True)
+    assert metadata["ir"] is not None
+    assert metadata["ir"].shape == (32, 32)
+    np.testing.assert_allclose(metadata["ir"][10, 14], np.float32(6000.0 / 65535.0), rtol=1e-4)
+
+
+def test_alpha_extrasamples_still_drop_binary_opacity_8bit_and_non_scanner_rgba(tmp_path) -> None:
+    rng = np.random.default_rng(7)
+    rgb16 = rng.integers(8000, 52000, size=(32, 32, 3), dtype=np.uint16)
+    cont_ch3 = rng.integers(24000, 48000, size=(32, 32, 1), dtype=np.uint16)
+
+    # 1. Non-scanner 16-bit RGBA with continuous alpha -> dropped
+    p_non_scan = tmp_path / "non_scanner_rgba.tif"
+    tifffile.imwrite(p_non_scan, np.concatenate([rgb16, cont_ch3], axis=2), photometric="rgb", extrasamples=["unassalpha"])
+    assert TiffLoader().load(str(p_non_scan), linear_raw=True)[1]["ir"] is None
+
+    # 2. Scanner-tagged 16-bit RGBA with binary cutout opacity {0, 65535} -> dropped
+    bin_alpha = np.zeros((32, 32, 1), dtype=np.uint16)
+    bin_alpha[4:28, 4:28] = 65535
+    p_cutout = tmp_path / "scanner_cutout_rgba.tif"
+    tifffile.imwrite(
+        p_cutout,
+        np.concatenate([rgb16, bin_alpha], axis=2),
+        photometric="rgb",
+        extrasamples=["unassalpha"],
+        extratags=[(271, "s", 0, "Nikon", True)],
+    )
+    assert TiffLoader().load(str(p_cutout), linear_raw=True)[1]["ir"] is None
+
+    # 3. 8-bit RGBA even with scanner tag -> dropped
+    rgba8 = rng.integers(20, 230, size=(32, 32, 4), dtype=np.uint8)
+    p_u8 = tmp_path / "rgba8.tif"
+    tifffile.imwrite(p_u8, rgba8, photometric="rgb", extrasamples=["assocalpha"], extratags=[(305, "s", 0, "VueScan", True)])
+    assert TiffLoader().load(str(p_u8), linear_raw=True)[1]["ir"] is None
