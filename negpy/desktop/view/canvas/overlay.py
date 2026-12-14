@@ -563,6 +563,7 @@ class CanvasOverlay(QWidget):
         # Before/after split: the stashed baseline frame, its content rect, its converted
         # QImage (cached like the host one) and whether the divider is under the mouse.
         self._compare_qimage_cache: Optional[Tuple[Any, tuple, QImage]] = None
+        # The frame shown before this one and its QImage, for a buffer that comes back. Not kept in HQ.
         self._prev_qimage_cache: Optional[Tuple[Any, tuple, QImage]] = None
         self._current_buffer_entry: Optional[Tuple[Any, tuple]] = None
         self._split_dragging: bool = False
@@ -849,6 +850,9 @@ class CanvasOverlay(QWidget):
             self._prev_qimage_cache = None
             self._compare_qimage_cache = None
             self._current_buffer_entry = None
+        elif self.state.hq_preview:
+            # A full-resolution spare would hold a second frame's pixels for a rare hit.
+            self._prev_qimage_cache = None
         elif self._current_buffer_entry is not None and self._qimage is not None and self._current_buffer_entry[0] is not buffer:
             self._prev_qimage_cache = (self._current_buffer_entry[0], self._current_buffer_entry[1], self._qimage)
         if buffer is not None:
@@ -874,8 +878,8 @@ class CanvasOverlay(QWidget):
 
     def refresh_compare(self) -> None:
         """Repaint the split after the stashed baseline frame changed (or went away)."""
-        buf = self.state.compare_before
-        if buf is not None and self._compare_qimage_cache is not None and self._compare_qimage_cache[0] is not buf:
+        # Kept only while it is the shown baseline: a dropped one would pin a frame and its QImage.
+        if self._compare_qimage_cache is not None and self._compare_qimage_cache[0] is not self.state.compare_before:
             self._compare_qimage_cache = None
         self._split_dragging = False
         if not self._compare_split_active() and self.cursor().shape() == Qt.CursorShape.SplitHCursor:
