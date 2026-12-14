@@ -352,6 +352,7 @@ class AppState:
     compare_before: Optional[Any] = None
     compare_before_rect: Optional[Tuple[int, int, int, int]] = None
     compare_before_key: str = ""
+    compare_before_qimage: Optional[Any] = None
     # Divider position, content-normalized x (0 = all after, 1 = all before)
     compare_split: float = 0.5
     # True while the compare key is held: the whole picture shows the baseline.

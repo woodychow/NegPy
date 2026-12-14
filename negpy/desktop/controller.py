@@ -755,7 +755,8 @@ class AppController(QObject):
         self.state: AppState = session_manager.state
         self._thumb_config: Optional[WorkspaceConfig] = None
         # The compare reference and label a held card eye borrowed (begin_card_compare).
-        self._card_compare_saved: Optional[Tuple[Optional[WorkspaceConfig], str]] = None
+        self._card_compare_saved: Optional[Tuple] = None
+        self._card_compare_cache: Optional[Tuple[str, str, np.ndarray, Optional[Tuple[int, int, int, int]], Any]] = None
         self._active_diptych_memo: tuple[str, Optional[tuple[dict, tuple[WorkspaceConfig, WorkspaceConfig]]]] = ("", None)
         # Halves already known to hold a real edit; spares _may_persist_measured_bounds a
         # repeat lookup per render. Only ever grows, since a row is never deleted mid-session.
@@ -3227,6 +3228,7 @@ class AppController(QObject):
         self._clear_test_strip()
         self._drop_zone_pins()
         self.exit_compare()
+        self._card_compare_cache = None
         self._keystone_lines = {}
         self.keystone_lines_cleared.emit()
         if self.state.flat_peek:
@@ -3645,6 +3647,7 @@ class AppController(QObject):
         # Resolution is in the memo key: every entry is now a permanent miss holding a
         # full-size texture.
         self._render_memo.clear()
+        self._card_compare_cache = None
         self.session.set_hq_preview(not self.state.hq_preview)
         self._render_memo.large_entries = self.state.hq_preview
         if self.state.current_file_path:
@@ -8759,6 +8762,8 @@ class AppController(QObject):
             gain_slices=self._preview_gain_slices(dip),
             source_orientation=self.state.preview_orientation,
             film_base=self.film_base(),
+            compare_key=self._compare_before_key() if compare_capture else "",
+            display_transform=self.display_transform_params() if compare_capture else None,
         )
 
         self._cancel_neighbor_prefetch()
@@ -8803,7 +8808,15 @@ class AppController(QObject):
             return
         self.state.compare_before = buffer
         self.state.compare_before_rect = metrics.get("content_rect")
-        self.state.compare_before_key = self._compare_before_key()
+        self.state.compare_before_key = metrics.get("compare_key") or self._compare_before_key()
+        self.state.compare_before_qimage = metrics.get("compare_before_qimage")
+        self._card_compare_cache = (
+            self.state.current_file_hash or "",
+            self.state.compare_before_key,
+            buffer,
+            self.state.compare_before_rect,
+            self.state.compare_before_qimage,
+        )
         self.compare_frame_ready.emit()
 
     def exit_compare(self) -> None:
@@ -8811,6 +8824,7 @@ class AppController(QObject):
         self.state.compare_before = None
         self.state.compare_before_rect = None
         self.state.compare_before_key = ""
+        self.state.compare_before_qimage = None
         self.state.compare_reference = None
         self.state.compare_reference_label = ""
         if self.state.compare_mode:
@@ -8844,6 +8858,7 @@ class AppController(QObject):
         # Drop the old reference's pixels, or they show under the new badge until the render lands.
         self.state.compare_before = None
         self.state.compare_before_key = ""
+        self.state.compare_before_qimage = None
         self.compare_frame_ready.emit()
         self._request_compare_baseline()
 
@@ -8879,8 +8894,31 @@ class AppController(QObject):
         st = self.state
         if st.compare_hold:
             return
-        self._card_compare_saved = (st.compare_reference, st.compare_reference_label)
+        self._card_compare_saved = (
+            st.compare_reference,
+            st.compare_reference_label,
+            st.compare_before,
+            st.compare_before_rect,
+            st.compare_before_key,
+            st.compare_before_qimage,
+        )
         st.compare_reference, st.compare_reference_label = config, label
+        key = self._compare_before_key()
+        fhash = st.current_file_hash or ""
+        cache = getattr(self, "_card_compare_cache", None)
+        if isinstance(cache, tuple) and len(cache) == 5 and cache[0] == fhash and cache[1] == key:
+            st.compare_before = cache[2]
+            st.compare_before_rect = cache[3]
+            st.compare_before_key = key
+            st.compare_before_qimage = cache[4]
+        else:
+            rmemo = getattr(self, "_render_memo", None)
+            entry = rmemo.get(fhash, key) if fhash and isinstance(rmemo, RenderMemo) else None
+            if isinstance(entry, dict) and isinstance(entry.get("base_positive"), np.ndarray):
+                st.compare_before = entry["base_positive"]
+                st.compare_before_rect = entry.get("content_rect")
+                st.compare_before_key = key
+                st.compare_before_qimage = None
         self.begin_compare_hold()
         if not st.compare_hold:
             self._restore_card_compare()
@@ -8893,11 +8931,34 @@ class AppController(QObject):
 
     def _restore_card_compare(self) -> None:
         st = self.state
-        st.compare_reference, st.compare_reference_label = self._card_compare_saved
+        saved = self._card_compare_saved
         self._card_compare_saved = None
+        if saved is None:
+            return
+        if len(saved) == 6:
+            (
+                st.compare_reference,
+                st.compare_reference_label,
+                saved_before,
+                saved_rect,
+                saved_key,
+                saved_qimg,
+            ) = saved
+        else:
+            st.compare_reference, st.compare_reference_label = saved[:2]
+            saved_before, saved_rect, saved_key, saved_qimg = None, None, "", None
+        if st.compare_mode and isinstance(saved_before, np.ndarray) and saved_key == self._compare_before_key():
+            st.compare_before = saved_before
+            st.compare_before_rect = saved_rect
+            st.compare_before_key = saved_key
+            st.compare_before_qimage = saved_qimg
+            self.compare_frame_ready.emit()
+            return
         # The stash holds the card's pixels, never the split's baseline.
         st.compare_before = None
+        st.compare_before_rect = None
         st.compare_before_key = ""
+        st.compare_before_qimage = None
         if st.compare_mode:
             self.compare_frame_ready.emit()
             self._request_compare_baseline()
@@ -10455,11 +10516,23 @@ class AppController(QObject):
         # The baseline half of the split is stashed, never displayed: it must not reach
         # last_metrics, the memo, the thumbnail or the canvas.
         if metrics.get("compare"):
-            if self.state.compare_mode or self.state.compare_hold:
+            ckey = metrics.get("compare_key") or ""
+            if (self.state.compare_mode or self.state.compare_hold) and (not ckey or ckey == self._compare_before_key()):
                 self._capture_compare_before(metrics)
+            elif ckey and isinstance(metrics.get("base_positive"), np.ndarray):
+                self._card_compare_cache = (
+                    self.state.current_file_hash or "",
+                    ckey,
+                    metrics["base_positive"],
+                    metrics.get("content_rect"),
+                    metrics.get("compare_before_qimage"),
+                )
+            live_gpu_tex = isinstance(self.state.last_metrics.get("base_positive"), GPUTexture) or isinstance(
+                self.state.last_metrics.get("normalized_log"), GPUTexture
+            )
             if self._pending_render_task is not None:
                 self._dispatch_pending_render()
-            else:
+            elif "base_positive" not in self.state.last_metrics or live_gpu_tex:
                 # The engine pool hands every render the same output texture, so this one
                 # has just overwritten the edit the canvas is sampling. Print it again.
                 self.request_render()
@@ -10978,6 +11051,7 @@ class AppController(QObject):
             self.capture_thread.wait()
         # Memo-owned textures outlive the pool, so they must die before the device.
         self._render_memo.clear()
+        self._card_compare_cache = None
         self.render_worker.destroy_all()
         if self._export_view_worker is not None:
             self._export_view_worker.destroy()

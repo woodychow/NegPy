@@ -562,7 +562,9 @@ class CanvasOverlay(QWidget):
 
         # Before/after split: the stashed baseline frame, its content rect, its converted
         # QImage (cached like the host one) and whether the divider is under the mouse.
-        self._compare_qimage_cache: Optional[Tuple[tuple, QImage]] = None
+        self._compare_qimage_cache: Optional[Tuple[Any, tuple, QImage]] = None
+        self._prev_qimage_cache: Optional[Tuple[Any, tuple, QImage]] = None
+        self._current_buffer_entry: Optional[Tuple[Any, tuple]] = None
         self._split_dragging: bool = False
 
         self.zoom_level: float = 1.0
@@ -843,11 +845,23 @@ class CanvasOverlay(QWidget):
         self._display_cs = color_space
         self._monitor_icc_bytes = monitor_icc_bytes
         self._proof = proof
+        if buffer is None and gpu_texture is None:
+            self._prev_qimage_cache = None
+            self._compare_qimage_cache = None
+            self._current_buffer_entry = None
+        elif self._current_buffer_entry is not None and self._qimage is not None and self._current_buffer_entry[0] is not buffer:
+            self._prev_qimage_cache = (self._current_buffer_entry[0], self._current_buffer_entry[1], self._qimage)
         if buffer is not None:
-            self._qimage = ImageConverter.to_qimage(buffer, color_space, monitor_icc_bytes, proof)
+            t_key = (color_space, monitor_icc_bytes, proof)
+            if self._prev_qimage_cache is not None and self._prev_qimage_cache[0] is buffer and self._prev_qimage_cache[1] == t_key:
+                self._qimage = self._prev_qimage_cache[2]
+            else:
+                self._qimage = ImageConverter.to_qimage(buffer, color_space, monitor_icc_bytes, proof)
+            self._current_buffer_entry = (buffer, t_key)
             self._current_size = (self._qimage.width(), self._qimage.height())
         else:
             self._qimage = None
+            self._current_buffer_entry = None
             self._current_size = gpu_size
 
         if self._tool_mode == ToolMode.CROP_MANUAL and self._crop_drag_mode is None:
@@ -860,7 +874,9 @@ class CanvasOverlay(QWidget):
 
     def refresh_compare(self) -> None:
         """Repaint the split after the stashed baseline frame changed (or went away)."""
-        self._compare_qimage_cache = None
+        buf = self.state.compare_before
+        if buf is not None and self._compare_qimage_cache is not None and self._compare_qimage_cache[0] is not buf:
+            self._compare_qimage_cache = None
         self._split_dragging = False
         if not self._compare_split_active() and self.cursor().shape() == Qt.CursorShape.SplitHCursor:
             self.unsetCursor()
@@ -1388,11 +1404,18 @@ class CanvasOverlay(QWidget):
         buf = self.state.compare_before
         if not isinstance(buf, np.ndarray):
             return None
-        key = (id(buf), self._display_cs, self._monitor_icc_bytes, self._proof)
-        if self._compare_qimage_cache is not None and self._compare_qimage_cache[0] == key:
-            return self._compare_qimage_cache[1]
+        t_key = (self._display_cs, self._monitor_icc_bytes, self._proof)
+        if self._compare_qimage_cache is not None and self._compare_qimage_cache[0] is buf and self._compare_qimage_cache[1] == t_key:
+            return self._compare_qimage_cache[2]
+        pre = getattr(self.state, "compare_before_qimage", None)
+        if isinstance(pre, tuple) and len(pre) == 3 and pre[0] is buf and pre[1] == t_key:
+            self._compare_qimage_cache = pre
+            return pre[2]
+        if self._prev_qimage_cache is not None and self._prev_qimage_cache[0] is buf and self._prev_qimage_cache[1] == t_key:
+            self._compare_qimage_cache = self._prev_qimage_cache
+            return self._prev_qimage_cache[2]
         img = ImageConverter.to_qimage(buf, self._display_cs, self._monitor_icc_bytes, self._proof)
-        self._compare_qimage_cache = (key, img)
+        self._compare_qimage_cache = (buf, t_key, img)
         return img
 
     def _compare_before_src(self, before: QImage) -> QRectF:

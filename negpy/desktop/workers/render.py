@@ -141,6 +141,8 @@ class RenderTask:
     # The roll's clear film base set with the Film Base tool, per-channel log10 transmittance;
     # None lets the rebate reader stand in.
     film_base: Optional[tuple] = None
+    compare_key: str = ""
+    display_transform: Optional[tuple] = None
 
 
 @dataclass(frozen=True)
@@ -484,6 +486,15 @@ class RenderWorker(QObject):
                     np.ascontiguousarray(result.readback()[:, :, :3]) if task.wants_thumbnail and isinstance(result, GPUTexture) else None
                 )
                 timing.lap("thumbnail readback")
+            if task.compare and isinstance(result, GPUTexture):
+                rb = result.readback()
+                result = np.ascontiguousarray(rb[:, :, :3]) if rb.ndim == 3 and rb.shape[2] >= 3 else rb
+            if task.compare and task.display_transform is not None and isinstance(result, np.ndarray):
+                from negpy.desktop.converters import ImageConverter
+
+                cs, icc_bytes, proof = task.display_transform
+                qimg = ImageConverter.to_qimage(result, cs, icc_bytes, proof)
+                metrics["compare_before_qimage"] = (result, (cs, icc_bytes, proof), qimg)
             h, w = task.buffer.shape[:2] if isinstance(task.buffer, np.ndarray) else (0, 0)
             # A drag renders many frames a second, so only a settled render logs at info.
             log = logger.info if task.readback_metrics and not task.interactive else logger.debug
@@ -502,6 +513,7 @@ class RenderWorker(QObject):
             metrics["ephemeral"] = task.ephemeral
             metrics["memo_key"] = task.memo_key
             metrics["compare"] = task.compare
+            metrics["compare_key"] = task.compare_key
             metrics["interactive"] = task.interactive
             metrics["crop_preview_full"] = task.crop_preview_full
             metrics["config_override"] = task.config_override
