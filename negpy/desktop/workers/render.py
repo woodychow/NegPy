@@ -141,7 +141,9 @@ class RenderTask:
     # The roll's clear film base set with the Film Base tool, per-channel log10 transmittance;
     # None lets the rebate reader stand in.
     film_base: Optional[tuple] = None
+    # The baseline's identity when it was requested, so a frame that is stale on arrival is not stashed.
     compare_key: str = ""
+    # (color_space, monitor_icc_bytes, proof) for the baseline's display QImage, built off the UI thread.
     display_transform: Optional[tuple] = None
 
 
@@ -438,6 +440,24 @@ class RenderWorker(QObject):
         gap = gap_px(left.shape[along], right.shape[along], task.gutter_thickness)
         return join_halves(left, right, gap, axis=task.split_axis), metrics
 
+    @staticmethod
+    def _prepare_compare_frame(task: RenderTask, result: Any, metrics: dict) -> Any:
+        """The baseline's host pixels, with its display QImage in metrics. A failure here is logged
+        and leaves the frame to the controller: a lost baseline must not fail the render as a load."""
+        try:
+            if isinstance(result, GPUTexture):
+                rb = result.readback()
+                result = np.ascontiguousarray(rb[:, :, :3]) if rb.ndim == 3 and rb.shape[2] >= 3 else rb
+            if task.display_transform is not None and isinstance(result, np.ndarray):
+                from negpy.desktop.converters import ImageConverter
+
+                cs, icc_bytes, proof = task.display_transform
+                qimg = ImageConverter.to_qimage(result, cs, icc_bytes, proof)
+                metrics["compare_before_qimage"] = (result, (cs, icc_bytes, proof), qimg)
+        except Exception:
+            logger.exception("Failed to prepare the before/after baseline frame")
+        return result
+
     @pyqtSlot(RenderTask)
     def process(self, task: RenderTask) -> None:
         """Executes the rendering pipeline for a single frame."""
@@ -486,15 +506,8 @@ class RenderWorker(QObject):
                     np.ascontiguousarray(result.readback()[:, :, :3]) if task.wants_thumbnail and isinstance(result, GPUTexture) else None
                 )
                 timing.lap("thumbnail readback")
-            if task.compare and isinstance(result, GPUTexture):
-                rb = result.readback()
-                result = np.ascontiguousarray(rb[:, :, :3]) if rb.ndim == 3 and rb.shape[2] >= 3 else rb
-            if task.compare and task.display_transform is not None and isinstance(result, np.ndarray):
-                from negpy.desktop.converters import ImageConverter
-
-                cs, icc_bytes, proof = task.display_transform
-                qimg = ImageConverter.to_qimage(result, cs, icc_bytes, proof)
-                metrics["compare_before_qimage"] = (result, (cs, icc_bytes, proof), qimg)
+            if task.compare:
+                result = self._prepare_compare_frame(task, result, metrics)
             h, w = task.buffer.shape[:2] if isinstance(task.buffer, np.ndarray) else (0, 0)
             # A drag renders many frames a second, so only a settled render logs at info.
             log = logger.info if task.readback_metrics and not task.interactive else logger.debug

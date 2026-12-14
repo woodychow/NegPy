@@ -286,6 +286,17 @@ class BackgroundBaseline(NamedTuple):
     remeasured: bool
 
 
+class _BaselineFrame(NamedTuple):
+    """A rendered compare baseline and the frame and `_compare_before_key` it was rendered for."""
+
+    file_hash: str
+    key: str
+    pixels: np.ndarray
+    rect: Optional[Tuple[int, int, int, int]]
+    # (pixels, display transform, QImage) from the render worker, or None.
+    qimage: Any
+
+
 # A keep_preview reload (same file, e.g. a mode switch) skips the spinner so a fast
 # lens-correction toggle doesn't flicker — but then shows nothing while a slow decode
 # runs. This backstop arms it late, only if that decode is still in flight by then.
@@ -754,9 +765,11 @@ class AppController(QObject):
         self.session = session_manager
         self.state: AppState = session_manager.state
         self._thumb_config: Optional[WorkspaceConfig] = None
-        # The compare reference and label a held card eye borrowed (begin_card_compare).
-        self._card_compare_saved: Optional[Tuple] = None
-        self._card_compare_cache: Optional[Tuple[str, str, np.ndarray, Optional[Tuple[int, int, int, int]], Any]] = None
+        # What a held card eye borrowed (begin_card_compare): the compare reference, its label and
+        # the split's baseline frame.
+        self._card_compare_saved: Optional[Tuple[Optional[WorkspaceConfig], str, Optional[_BaselineFrame]]] = None
+        # The last baseline rendered for this frame, so a repeat card hold needs no render.
+        self._card_compare_cache: Optional[_BaselineFrame] = None
         self._active_diptych_memo: tuple[str, Optional[tuple[dict, tuple[WorkspaceConfig, WorkspaceConfig]]]] = ("", None)
         # Halves already known to hold a real edit; spares _may_persist_measured_bounds a
         # repeat lookup per render. Only ever grows, since a row is never deleted mid-session.
@@ -979,6 +992,8 @@ class AppController(QObject):
         self._export_view_worker: Optional[ExportViewWorker] = None
         self._export_view_busy = False
         self._dispatched_render_state: Optional[tuple] = None  # _render_state() of the last plain render
+        # A baseline capture took the queue slot of an edit render, so the edit must render again.
+        self._edit_render_displaced = False
 
         self._crop_bounds_dirty = False
         # (tool, file hash, config) when Crop or Draw Region opened: what Esc puts back.
@@ -1331,6 +1346,7 @@ class AppController(QObject):
         self.session.frame_previews_ending.connect(self._previewed_meter_cards.clear)
         self.session.session_emptied.connect(self._render_memo.clear)
         self.session.session_emptied.connect(self._strip_memo.clear)
+        self.session.session_emptied.connect(self._drop_card_compare_cache)
         self.session.file_selected.connect(self._on_file_selected_load)
         self.session.state_changed.connect(self.config_updated.emit)
         self.session.state_changed.connect(self._render_if_state_moved)
@@ -8769,8 +8785,13 @@ class AppController(QObject):
         self._cancel_neighbor_prefetch()
         if config_override is None and not ephemeral:
             self._dispatched_render_state = self._render_state()
+        if config_override is None:
+            self._edit_render_displaced = False
 
         if self._is_rendering:
+            pending = self._pending_render_task
+            if compare_capture and pending is not None and not pending.config_override:
+                self._edit_render_displaced = True
             self._pending_render_task = task
             return
 
@@ -8785,8 +8806,9 @@ class AppController(QObject):
 
     def _compare_before_key(self) -> str:
         """Identity of the stashed baseline frame. Creative edits leave it alone (they are
-        reset in the baseline anyway); geometry, process and display changes invalidate it."""
-        return self._render_memo_key(self._baseline_compare_config())
+        reset in the baseline anyway); geometry, process, film base and display changes invalidate
+        it. A roll's film base is not in the config, so the memo key alone does not cover it."""
+        return f"{self._render_memo_key(self._baseline_compare_config())}|{self.film_base()!r}"
 
     def _request_compare_baseline(self) -> None:
         if self.state.preview_raw is None:
@@ -8806,30 +8828,48 @@ class AppController(QObject):
             buffer = np.ascontiguousarray(readback[:, :, :3]) if readback.ndim == 3 and readback.shape[2] >= 3 else readback
         if not isinstance(buffer, np.ndarray):
             return
-        self.state.compare_before = buffer
-        self.state.compare_before_rect = metrics.get("content_rect")
-        self.state.compare_before_key = metrics.get("compare_key") or self._compare_before_key()
-        self.state.compare_before_qimage = metrics.get("compare_before_qimage")
-        self._card_compare_cache = (
+        frame = _BaselineFrame(
             self.state.current_file_hash or "",
-            self.state.compare_before_key,
+            metrics.get("compare_key") or self._compare_before_key(),
             buffer,
-            self.state.compare_before_rect,
-            self.state.compare_before_qimage,
+            metrics.get("content_rect"),
+            metrics.get("compare_before_qimage"),
         )
+        self._show_baseline(frame)
+        self._card_compare_cache = frame
         self.compare_frame_ready.emit()
+
+    def _show_baseline(self, frame: Optional[_BaselineFrame]) -> None:
+        """Make *frame* the stashed baseline the split and the hold draw; None drops it."""
+        st = self.state
+        st.compare_before = frame.pixels if frame is not None else None
+        st.compare_before_rect = frame.rect if frame is not None else None
+        st.compare_before_key = frame.key if frame is not None else ""
+        st.compare_before_qimage = frame.qimage if frame is not None else None
+
+    def _shown_baseline(self) -> Optional[_BaselineFrame]:
+        st = self.state
+        if not isinstance(st.compare_before, np.ndarray):
+            return None
+        return _BaselineFrame(
+            st.current_file_hash or "", st.compare_before_key, st.compare_before, st.compare_before_rect, st.compare_before_qimage
+        )
+
+    def _drop_card_compare_cache(self) -> None:
+        self._card_compare_cache = None
 
     def exit_compare(self) -> None:
         """Leave the before/after split and drop the stashed baseline frame."""
-        self.state.compare_before = None
-        self.state.compare_before_rect = None
-        self.state.compare_before_key = ""
-        self.state.compare_before_qimage = None
+        had_baseline = self.state.compare_before is not None
+        self._show_baseline(None)
         self.state.compare_reference = None
         self.state.compare_reference_label = ""
         if self.state.compare_mode:
             self.state.compare_mode = False
             self.compare_changed.emit(False)
+        elif had_baseline:
+            # A baseline kept from a hold; the canvas lets go of its converted image here.
+            self.compare_frame_ready.emit()
 
     def compare_with_history_step(self, index: int) -> None:
         """Open the split against a history step instead of the default conversion."""
@@ -8856,9 +8896,7 @@ class AppController(QObject):
             self.toggle_compare()
             return
         # Drop the old reference's pixels, or they show under the new badge until the render lands.
-        self.state.compare_before = None
-        self.state.compare_before_key = ""
-        self.state.compare_before_qimage = None
+        self._show_baseline(None)
         self.compare_frame_ready.emit()
         self._request_compare_baseline()
 
@@ -8894,31 +8932,21 @@ class AppController(QObject):
         st = self.state
         if st.compare_hold:
             return
-        self._card_compare_saved = (
-            st.compare_reference,
-            st.compare_reference_label,
-            st.compare_before,
-            st.compare_before_rect,
-            st.compare_before_key,
-            st.compare_before_qimage,
-        )
+        self._card_compare_saved = (st.compare_reference, st.compare_reference_label, self._shown_baseline())
         st.compare_reference, st.compare_reference_label = config, label
-        key = self._compare_before_key()
         fhash = st.current_file_hash or ""
-        cache = getattr(self, "_card_compare_cache", None)
-        if isinstance(cache, tuple) and len(cache) == 5 and cache[0] == fhash and cache[1] == key:
-            st.compare_before = cache[2]
-            st.compare_before_rect = cache[3]
-            st.compare_before_key = key
-            st.compare_before_qimage = cache[4]
+        cache = self._card_compare_cache
+        if isinstance(cache, _BaselineFrame) and cache.file_hash == fhash and cache.key == self._compare_before_key():
+            self._show_baseline(cache)
         else:
-            rmemo = getattr(self, "_render_memo", None)
-            entry = rmemo.get(fhash, key) if fhash and isinstance(rmemo, RenderMemo) else None
-            if isinstance(entry, dict) and isinstance(entry.get("base_positive"), np.ndarray):
-                st.compare_before = entry["base_positive"]
-                st.compare_before_rect = entry.get("content_rect")
-                st.compare_before_key = key
-                st.compare_before_qimage = None
+            # A memo entry is this frame's render of the card-off config, keyed without the film base:
+            # it paints at once, and its empty key has begin_compare_hold render the baseline again.
+            entry = self._render_memo.get(fhash, self._render_memo_key(self._baseline_compare_config())) if fhash else None
+            pixels = entry.get("base_positive") if entry is not None else None
+            if entry is not None and isinstance(pixels, np.ndarray):
+                self._show_baseline(_BaselineFrame(fhash, "", pixels, entry.get("content_rect"), None))
+            else:
+                self._show_baseline(None)
         self.begin_compare_hold()
         if not st.compare_hold:
             self._restore_card_compare()
@@ -8935,32 +8963,21 @@ class AppController(QObject):
         self._card_compare_saved = None
         if saved is None:
             return
-        if len(saved) == 6:
-            (
-                st.compare_reference,
-                st.compare_reference_label,
-                saved_before,
-                saved_rect,
-                saved_key,
-                saved_qimg,
-            ) = saved
-        else:
-            st.compare_reference, st.compare_reference_label = saved[:2]
-            saved_before, saved_rect, saved_key, saved_qimg = None, None, "", None
-        if st.compare_mode and isinstance(saved_before, np.ndarray) and saved_key == self._compare_before_key():
-            st.compare_before = saved_before
-            st.compare_before_rect = saved_rect
-            st.compare_before_key = saved_key
-            st.compare_before_qimage = saved_qimg
+        st.compare_reference, st.compare_reference_label, baseline = saved
+        # The split's own baseline comes back unless a frame switch or an edit during the hold outdated it.
+        if (
+            st.compare_mode
+            and baseline is not None
+            and baseline.file_hash == (st.current_file_hash or "")
+            and baseline.key == self._compare_before_key()
+        ):
+            self._show_baseline(baseline)
             self.compare_frame_ready.emit()
             return
-        # The stash holds the card's pixels, never the split's baseline.
-        st.compare_before = None
-        st.compare_before_rect = None
-        st.compare_before_key = ""
-        st.compare_before_qimage = None
+        # compare_before holds the card's frame now, which never stands in for the split's baseline.
+        self._show_baseline(None)
+        self.compare_frame_ready.emit()
         if st.compare_mode:
-            self.compare_frame_ready.emit()
             self._request_compare_baseline()
 
     def toggle_compare(self) -> None:
@@ -10520,7 +10537,7 @@ class AppController(QObject):
             if (self.state.compare_mode or self.state.compare_hold) and (not ckey or ckey == self._compare_before_key()):
                 self._capture_compare_before(metrics)
             elif ckey and isinstance(metrics.get("base_positive"), np.ndarray):
-                self._card_compare_cache = (
+                self._card_compare_cache = _BaselineFrame(
                     self.state.current_file_hash or "",
                     ckey,
                     metrics["base_positive"],
@@ -10532,9 +10549,9 @@ class AppController(QObject):
             )
             if self._pending_render_task is not None:
                 self._dispatch_pending_render()
-            elif "base_positive" not in self.state.last_metrics or live_gpu_tex:
-                # The engine pool hands every render the same output texture, so this one
-                # has just overwritten the edit the canvas is sampling. Print it again.
+            elif self._edit_render_displaced or "base_positive" not in self.state.last_metrics or live_gpu_tex:
+                # The engine pool hands every render the same output texture, so a GPU baseline has
+                # overwritten the edit the canvas samples. A displaced edit render never ran.
                 self.request_render()
             AppController._continue_background_work(self)
             return

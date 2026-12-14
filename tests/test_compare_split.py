@@ -200,6 +200,20 @@ class TestControllerKeepsTheSplit(unittest.TestCase):
         self.assertFalse(self.tasks[-1].compare)
         self.assertIs(self.tasks[-1].config, self.controller.state.config)
 
+    def test_a_baseline_that_takes_an_edit_renders_queue_slot_prints_the_edit_after(self):
+        """A CPU baseline overwrites no texture, but it drops the edit render queued in its one slot."""
+        self.controller.state.last_metrics["base_positive"] = np.zeros((2, 2, 3), np.float32)
+        self.controller._is_rendering = True
+        self.controller.request_render()
+        self.controller.begin_compare_hold()
+        self.assertTrue(self.controller._pending_render_task.compare)
+
+        self.controller._dispatch_pending_render()
+        self._finish(self.tasks[-1])
+
+        self.assertFalse(self.tasks[-1].compare)
+        self.assertFalse(self.controller._edit_render_displaced)
+
     def test_an_edit_keeps_the_split_and_reuses_the_stashed_baseline(self):
         self.controller.toggle_compare()
         self._finish(self.tasks[-1])
