@@ -1,0 +1,3 @@
+[submodule "negpy_core/third_party/LibRaw"]
+	path = negpy_core/third_party/LibRaw
+	url = https://github.com/LibRaw/LibRaw.git
