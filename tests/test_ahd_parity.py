@@ -1,4 +1,4 @@
-"""`ahd_postprocess` against rawpy's own AHD decode. The output must be identical, every value.
+"""`ahd_postprocess` and `half_postprocess` against rawpy's own decodes. The output must be identical, every value.
 
 Inputs are synthetic Bayer DNGs written here (all four CFA layouts, odd sizes, sizes on both sides
 of the AHD tiles, per-cell black levels, and content that exercises the interpolation and clamps),
@@ -14,7 +14,7 @@ import rawpy
 import tifffile
 
 from negpy.infrastructure.loaders import ahd
-from negpy.infrastructure.loaders.ahd import ahd_postprocess, libraw_rgb_cam
+from negpy.infrastructure.loaders.ahd import ahd_postprocess, half_postprocess, libraw_rgb_cam
 
 FIXED = dict(
     gamma=(1, 1),
@@ -77,12 +77,12 @@ def mosaic(content: str, h: int, w: int) -> np.ndarray:
     return np.clip(img, 0, 16383).astype(np.uint16)
 
 
-def compare(path: Path, kw: dict) -> bool:
+def compare(path: Path, kw: dict, half: bool = False) -> bool:
     """Whether negpy_core handled the file; what it returns must equal rawpy's decode."""
     with rawpy.imread(str(path)) as r:
-        want = r.postprocess(**FIXED, **kw)
+        want = r.postprocess(**FIXED, **kw, half_size=half)
     with rawpy.imread(str(path)) as r:
-        got = ahd_postprocess(r, str(path), **kw)
+        got = (half_postprocess if half else ahd_postprocess)(r, str(path), **kw)
     if got is None:
         return False
     assert got.dtype == want.dtype and got.shape == want.shape
@@ -99,6 +99,22 @@ def test_synthetic_bayer_matches_rawpy(tmp_path, cfa, size, content):
     write_cfa_dng(path, mosaic(content, *size), CFA[cfa])
     for name, kw in SETTINGS.items():
         assert compare(path, kw), f"{name}: left to rawpy"
+
+
+@pytest.mark.parametrize("cfa", list(CFA))
+@pytest.mark.parametrize("size", [(36, 54), (37, 53), (38, 53), (37, 54), (600, 700)])
+@pytest.mark.parametrize("content", ["random", "edges"])
+def test_half_size_matches_rawpy(tmp_path, cfa, size, content):
+    path = tmp_path / "s.dng"
+    write_cfa_dng(path, mosaic(content, *size), CFA[cfa])
+    for name, kw in SETTINGS.items():
+        assert compare(path, kw, half=True), f"{name}: left to rawpy"
+
+
+def test_half_size_leaves_hidden_black_levels_to_rawpy(tmp_path):
+    path = tmp_path / "s.dng"
+    write_cfa_dng(path, mosaic("edges", 64, 64), CFA["RGGB"], black=(200, 260, 310, 290))
+    assert not compare(path, SETTINGS["camera wb"], half=True)
 
 
 @pytest.mark.parametrize("content", ["random", "edges"])
@@ -127,6 +143,7 @@ def test_an_image_at_black_matches_rawpy(tmp_path):
     write_cfa_dng(path, np.full((64, 80), 256, np.uint16), CFA["RGGB"])
     for kw in SETTINGS.values():
         compare(path, kw)
+        compare(path, kw, half=True)
 
 
 def test_black_level_per_cell_position(tmp_path):
@@ -147,36 +164,43 @@ def test_uncertain_files_are_left_to_rawpy(tmp_path):
     assert ahd_postprocess(object(), str(path)) is None
 
 
-def test_postprocess_takes_only_plain_ahd_decodes(tmp_path, monkeypatch):
+def test_postprocess_takes_only_plain_decodes(tmp_path, monkeypatch):
     """Every other setting goes to rawpy, and either way the result is rawpy's."""
     path = tmp_path / "s.dng"
     write_cfa_dng(path, mosaic("edges", 90, 120), CFA["GBRG"])
     taken = []
-    real = ahd.ahd_postprocess
-    monkeypatch.setattr(ahd, "ahd_postprocess", lambda *a, **k: taken.append(1) or real(*a, **k))
+    for name in ("ahd_postprocess", "half_postprocess"):
+        real = getattr(ahd, name)
+        monkeypatch.setattr(ahd, name, lambda *a, real=real, name=name, **k: taken.append(name) or real(*a, **k))
     plain = dict(FIXED, use_camera_wb=True, user_wb=None, user_sat=None, highlight_mode=0, bright=1.0, half_size=False)
+    half = dict(plain, half_size=True, demosaic_algorithm=rawpy.DemosaicAlgorithm.LINEAR)
     cases = [
-        (plain, True),
-        (dict(plain, highlight_mode=5, bright=2.0), False),
-        (dict(plain, half_size=True), False),
-        (dict(plain, demosaic_algorithm=rawpy.DemosaicAlgorithm.VNG), False),
-        (dict(plain, gamma=(2.222, 4.5)), False),
-        (dict(plain, output_bps=8), False),
-        (dict(plain, four_color_rgb=True), False),
-        ({k: v for k, v in plain.items() if k != "user_flip"}, False),
+        (plain, ["ahd_postprocess"]),
+        (dict(plain, half_size=True), ["half_postprocess"]),
+        (half, ["half_postprocess"]),
+        (dict(half, highlight_mode=5, bright=2.0), []),
+        (dict(half, gamma=(2.222, 4.5)), []),
+        (dict(half, four_color_rgb=True), []),
+        (dict(plain, highlight_mode=5, bright=2.0), []),
+        (dict(plain, demosaic_algorithm=rawpy.DemosaicAlgorithm.VNG), []),
+        (dict(plain, gamma=(2.222, 4.5)), []),
+        (dict(plain, output_bps=8), []),
+        (dict(plain, four_color_rgb=True), []),
+        ({k: v for k, v in plain.items() if k != "user_flip"}, []),
+        ({k: v for k, v in plain.items() if k != "demosaic_algorithm"}, []),
     ]
-    for settings, fast in cases:
+    for settings, want_taken in cases:
         taken.clear()
         with rawpy.imread(str(path)) as r:
             want = r.postprocess(**settings)
         with rawpy.imread(str(path)) as r:
             np.testing.assert_array_equal(ahd.postprocess(r, str(path), **settings), want)
-        assert bool(taken) == fast, settings
+        assert taken == want_taken, settings
 
 
 @pytest.mark.parametrize("black", [(256,), (200, 260, 310, 290)])
 def test_the_app_decodes_match_rawpy(tmp_path, monkeypatch, black):
-    """Export, full-resolution preview, linear export and capture: the same pixels and metadata
+    """Export, previews, detection, linear export and capture: the same pixels and metadata
     with the negpy_core decode as with rawpy alone."""
     from negpy.infrastructure.capture.raw_demosaic import linear_demosaic
     from negpy.services.export.linear_output import _decode_camera_raw_buffer
@@ -189,15 +213,22 @@ def test_the_app_decodes_match_rawpy(tmp_path, monkeypatch, black):
     def decodes():
         rgb, meta = ImageProcessor()._decode_sensor_rgb(str(path), linear_raw=False)
         preview, dims, _ = PreviewManager().load_linear_preview(str(path), full_resolution=True)
+        small, small_dims, _ = PreviewManager().load_linear_preview(str(path))
+        detection = PreviewManager().decode_for_detection(str(path))
+        fast, _ = ImageProcessor()._decode_sensor_rgb(str(path), linear_raw=True, fast=True)
         linear, wb, _, lens = _decode_camera_raw_buffer(str(path))
-        return [rgb, meta["cam_xyz"], meta["camera_wb"], preview, dims, linear, wb, lens, linear_demosaic(str(path))]
+        capture = [linear_demosaic(str(path), half_size=h) for h in (False, True)]
+        full = [rgb, meta["cam_xyz"], meta["camera_wb"], preview, dims, linear, wb, lens]
+        return [*full, small, small_dims, detection, fast, *capture]
 
     taken = []
-    real = ahd.ahd_postprocess
-    monkeypatch.setattr(ahd, "ahd_postprocess", lambda *a, **k: taken.append(1) or real(*a, **k))
+    for name in ("ahd_postprocess", "half_postprocess"):
+        real = getattr(ahd, name)
+        monkeypatch.setattr(ahd, name, lambda *a, real=real, name=name, **k: taken.append(name) or real(*a, **k))
     got = decodes()
-    assert len(taken) == 4, "a decode did not go through negpy_core"
-    monkeypatch.setattr(ahd, "ahd_postprocess", lambda *a, **k: None)
+    assert taken.count("ahd_postprocess") == taken.count("half_postprocess") == 4, "a decode did not go through negpy_core"
+    for name in ("ahd_postprocess", "half_postprocess"):
+        monkeypatch.setattr(ahd, name, lambda *a, **k: None)
     for g, w in zip(got, decodes(), strict=True):
         if isinstance(w, np.ndarray):
             np.testing.assert_array_equal(g, w)
@@ -214,8 +245,10 @@ def test_camera_raws_match_rawpy():
     assert files, "NEGPY_RAW_CORPUS has no files"
     for p in files:
         for name, kw in SETTINGS.items():
-            try:
-                done = compare(p, kw)
-            except AssertionError as e:
-                raise AssertionError(f"{p.name}, {name}: {e}") from None
-            print(f"{p.name}, {name}: {'negpy_core' if done else 'left to rawpy'}")
+            for half in (False, True):
+                case = f"{p.name}, {name}, {'half' if half else 'full'} size"
+                try:
+                    done = compare(p, kw, half)
+                except AssertionError as e:
+                    raise AssertionError(f"{case}: {e}") from None
+                print(f"{case}: {'negpy_core' if done else 'left to rawpy'}")

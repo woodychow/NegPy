@@ -681,7 +681,9 @@ class PreviewManager:
                 post_kw: dict = {} if (isinstance(raw, NonStandardFileWrapper) or is_xtrans(raw)) else {"half_size": True}
                 # NonStandardFileWrapper has no camera calibration to read; its postprocess ignores user_sat anyway.
                 user_sat = None if isinstance(raw, NonStandardFileWrapper) else _user_sat(raw)
-                rgb = raw.postprocess(
+                rgb = postprocess(
+                    raw,
+                    file_path,
                     gamma=(1, 1),
                     no_auto_bright=True,
                     adjust_maximum_thr=0.0,

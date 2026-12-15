@@ -48,6 +48,35 @@ fn demosaiced<'py>(
     Ok(done.map(|()| out))
 }
 
+/// The visible part of a sensor readout, checked.
+fn visible<'a>(
+    sensor: &'a PyReadonlyArray2<'_, u16>,
+    (top, left): (usize, usize),
+    (height, width): (usize, usize),
+) -> PyResult<(&'a [u16], mosaic::Window)> {
+    let &[rows, stride] = sensor.shape() else {
+        return Err(PyValueError::new_err("sensor needs 2 dimensions"));
+    };
+    let fits =
+        |at: usize, n: usize, limit: usize| at.checked_add(n).is_some_and(|end| end <= limit);
+    if !fits(top, height, rows) || !fits(left, width, stride) {
+        return Err(PyValueError::new_err(
+            "the visible area is outside the sensor",
+        ));
+    }
+    let window = mosaic::Window {
+        stride,
+        top,
+        left,
+        height,
+        width,
+    };
+    let sensor = sensor
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("needs a contiguous array"))?;
+    Ok((sensor, window))
+}
+
 /// LibRaw's AHD decode of the `size` = (height, width) visible pixels at `origin` = (top, left)
 /// of a uint16 sensor readout, as a height x width x 3 uint16 array. `pattern` is the 2x2
 /// pattern of colour indices (0 R, 1 G, 2 B, 3 second G), `black` and `multipliers` the black
@@ -67,30 +96,40 @@ fn ahd_from_sensor<'py>(
     rgb_cam: Mat3,
 ) -> PyResult<Option<Bound<'py, PyArray3<u16>>>> {
     check(size.0, size.1, pattern)?;
-    let &[rows, stride] = sensor.shape() else {
-        return Err(PyValueError::new_err("sensor needs 2 dimensions"));
-    };
-    let fits =
-        |at: usize, n: usize, limit: usize| at.checked_add(n).is_some_and(|end| end <= limit);
-    if !fits(origin.0, size.0, rows) || !fits(origin.1, size.1, stride) {
-        return Err(PyValueError::new_err(
-            "the visible area is outside the sensor",
-        ));
-    }
-    let sensor = sensor
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("needs a contiguous array"))?;
-    let window = mosaic::Window {
-        stride,
-        top: origin.0,
-        left: origin.1,
-        height: size.0,
-        width: size.1,
-    };
+    let (sensor, window) = visible(&sensor, origin, size)?;
     let gains = mosaic::gains(multipliers, maximum);
     demosaiced(py, size, pattern, rgb_cam, move || {
         mosaic::from_sensor(sensor, window, pattern, black, gains)
     })
+}
+
+/// LibRaw's `half_size` decode, one pixel per 2x2 cell, as a ceil(height / 2) x ceil(width / 2)
+/// x 3 uint16 array. The arguments are as in `ahd_from_sensor`. None if no pixel is above black.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn half_from_sensor<'py>(
+    py: Python<'py>,
+    sensor: PyReadonlyArray2<'py, u16>,
+    origin: (usize, usize),
+    size: (usize, usize),
+    pattern: Pattern,
+    black: [u16; 4],
+    multipliers: [f32; 4],
+    maximum: u32,
+) -> PyResult<Option<Bound<'py, PyArray3<u16>>>> {
+    check(size.0, size.1, pattern)?;
+    let (sensor, window) = visible(&sensor, origin, size)?;
+    let gains = mosaic::gains(multipliers, maximum);
+    let shape = [size.0.div_ceil(2), size.1.div_ceil(2), 3];
+    let out = PyArray3::<u16>::zeros(py, shape, false);
+    let done = {
+        let mut rw = out.readwrite();
+        let (dst, _) = rw.as_slice_mut()?.as_chunks_mut::<3>();
+        super::detach(py, size.0 * size.1, || {
+            mosaic::half_size(sensor, window, pattern, black, gains, dst)
+        })
+    };
+    Ok(done.then_some(out))
 }
 
 /// LibRaw's AHD demosaic of a mosaic given as 2x2 cells after black level and white balance
@@ -120,5 +159,6 @@ fn ahd_from_cells<'py>(
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(libraw_rgb_cam, m)?)?;
     m.add_function(wrap_pyfunction!(ahd_from_sensor, m)?)?;
+    m.add_function(wrap_pyfunction!(half_from_sensor, m)?)?;
     m.add_function(wrap_pyfunction!(ahd_from_cells, m)?)
 }

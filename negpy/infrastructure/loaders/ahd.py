@@ -1,9 +1,10 @@
-"""LibRaw's AHD demosaic run by negpy_core instead of LibRaw, with the same output.
+"""LibRaw's AHD and half-size decodes run by negpy_core instead of LibRaw, with the same output.
 
 rawpy still unpacks the file. negpy_core does the rest in parallel: black level, white balance
-and AHD. Where rawpy does not expose LibRaw's black levels in full, LibRaw subtracts them and
-applies the white balance itself: a `half_size`, `four_color_rgb` decode returns that mosaic
-before any interpolation, one pixel per 2x2 cell.
+and AHD, or 2x2 binning. Where rawpy does not expose LibRaw's black levels in full, a half-size
+decode stays with LibRaw, and for AHD LibRaw subtracts them and applies the white balance itself:
+a `half_size`, `four_color_rgb` decode returns that mosaic before any interpolation, one pixel
+per 2x2 cell.
 """
 
 import struct
@@ -27,7 +28,7 @@ _TIFF_RAWS = {".arw", ".cr2", ".dng", ".nef", ".orf", ".pef", ".rw2"}
 _KNOWN_RAWS = _TIFF_RAWS | {".cr3"}
 
 
-# The `postprocess` settings every full-size NegPy decode uses, and the ones that must be off.
+# The `postprocess` settings every linear NegPy decode uses, and the ones that must be off.
 _FIXED = {
     "gamma": (1, 1),
     "no_auto_bright": True,
@@ -35,27 +36,33 @@ _FIXED = {
     "output_bps": 16,
     "output_color": rawpy.ColorSpace.raw,
     "user_flip": 0,
-    "demosaic_algorithm": rawpy.DemosaicAlgorithm.AHD,
 }
-_OFF = {"highlight_mode": 0, "bright": 1.0, "half_size": False}
+_OFF = {"highlight_mode": 0, "bright": 1.0}
 _FREE = {"use_camera_wb", "user_wb", "user_sat"}
+_METHOD = {"demosaic_algorithm", "half_size"}
 
 
 def postprocess(raw: Any, path: str, **settings: Any) -> np.ndarray:
     """`raw.postprocess(**settings)`, the same array, by negpy_core where it can. `path` is the
     file `raw` was opened from.
 
-    `raw.sizes` may describe a half-size decode afterwards: read it before."""
-    if _is_plain_ahd(settings):
-        rgb = ahd_postprocess(raw, path, **{k: settings[k] for k in _FREE & settings.keys()})
+    `raw.sizes` may or may not describe a half-size decode afterwards: read it before."""
+    if _is_plain(settings):
+        free = {k: settings[k] for k in _FREE & settings.keys()}
+        rgb = None
+        # A half-size decode has no interpolation, so the demosaic method is not used.
+        if settings.get("half_size"):
+            rgb = half_postprocess(raw, path, **free)
+        elif settings.get("demosaic_algorithm") == rawpy.DemosaicAlgorithm.AHD:
+            rgb = ahd_postprocess(raw, path, **free)
         if rgb is not None:
             return rgb
     return raw.postprocess(**settings)
 
 
-def _is_plain_ahd(settings: dict[str, Any]) -> bool:
+def _is_plain(settings: dict[str, Any]) -> bool:
     return (
-        settings.keys() <= _FIXED.keys() | _OFF.keys() | _FREE
+        settings.keys() <= _FIXED.keys() | _OFF.keys() | _FREE | _METHOD
         and all(k in settings and settings[k] == v for k, v in _FIXED.items())
         and all(settings.get(k, v) == v for k, v in _OFF.items())
     )
@@ -73,32 +80,17 @@ def ahd_postprocess(
     (linear, 16-bit, output_color raw, user_flip 0, highlight mode Clip, bright 1, no automatic
     brightness or maximum), or None where that is not certain: the caller then uses rawpy.
     Settings that need other values are for rawpy as well."""
-    if type(raw) is not rawpy.RawPy or raw.raw_type != rawpy.RawType.Flat:
-        return None
-    sizes = raw.sizes
-    height, width = sizes.height, sizes.width
-    pattern = raw.raw_pattern
-    if (
-        raw.num_colors != 3
-        or pattern is None
-        or pattern.shape != (2, 2)
-        or sorted(pattern.flat) != [0, 1, 2, 3]
-        or {int(pattern[0, 0]), int(pattern[1, 1])} not in ({0, 2}, {1, 3})
-        or sizes.pixel_aspect != 1
-        or min(height, width) < _MIN_SIDE
-    ):
+    if not _is_bayer(raw):
         return None
     rgb_cam = libraw_rgb_cam(raw, path)
     if rgb_cam is None:
         return None
-    size, cells_pattern = (height, width), pattern.tolist()
-    levels = _levels(raw, path, use_camera_wb, user_wb, user_sat)
-    if levels is not None:
-        sensor, origin = raw.raw_image, (sizes.top_margin, sizes.left_margin)
-        if origin[0] + height <= sensor.shape[0] and origin[1] + width <= sensor.shape[1]:
-            rgb = negpy_core.ahd_from_sensor(sensor, origin, size, cells_pattern, *levels, rgb_cam)
-            if rgb is not None:
-                return rgb
+    size, pattern = _layout(raw)
+    sensor = _sensor(raw, path, use_camera_wb, user_wb, user_sat)
+    if sensor is not None:
+        rgb = negpy_core.ahd_from_sensor(*sensor, rgb_cam)
+        if rgb is not None:
+            return rgb
     cells = raw.postprocess(
         half_size=True,
         four_color_rgb=True,
@@ -113,9 +105,58 @@ def ahd_postprocess(
         user_sat=user_sat,
     )
     # A sensor LibRaw rotates (Fuji SuperCCD) comes back in another shape.
-    if cells.shape != ((height + 1) // 2, (width + 1) // 2, 4):
+    if cells.shape != ((size[0] + 1) // 2, (size[1] + 1) // 2, 4):
         return None
-    return negpy_core.ahd_from_cells(cells, size, cells_pattern, rgb_cam)
+    return negpy_core.ahd_from_cells(cells, size, pattern, rgb_cam)
+
+
+def half_postprocess(
+    raw: Any,
+    path: str,
+    *,
+    use_camera_wb: bool = False,
+    user_wb: Optional[Sequence[float]] = None,
+    user_sat: Optional[int] = None,
+) -> Optional[np.ndarray]:
+    """`ahd_postprocess` for a `half_size` decode: one pixel per 2x2 cell, its greens averaged.
+    It needs no colour matrix, and returns None where rawpy does not show the black levels."""
+    if not _is_bayer(raw):
+        return None
+    sensor = _sensor(raw, path, use_camera_wb, user_wb, user_sat)
+    return None if sensor is None else negpy_core.half_from_sensor(*sensor)
+
+
+def _is_bayer(raw: Any) -> bool:
+    """True for a three-colour 2x2 Bayer sensor with square pixels, read by rawpy."""
+    if type(raw) is not rawpy.RawPy or raw.raw_type != rawpy.RawType.Flat:
+        return False
+    sizes, pattern = raw.sizes, raw.raw_pattern
+    return (
+        pattern is not None
+        and pattern.shape == (2, 2)
+        and sorted(pattern.flat) == [0, 1, 2, 3]
+        and {int(pattern[0, 0]), int(pattern[1, 1])} in ({0, 2}, {1, 3})
+        and raw.num_colors == 3
+        and sizes.pixel_aspect == 1
+        and min(sizes.height, sizes.width) >= _MIN_SIDE
+    )
+
+
+def _layout(raw: Any) -> tuple[tuple[int, int], list[list[int]]]:
+    """The visible (height, width) and the 2x2 pattern of colour indices."""
+    return (raw.sizes.height, raw.sizes.width), raw.raw_pattern.tolist()
+
+
+def _sensor(raw: Any, path: str, use_camera_wb: bool, user_wb: Optional[Sequence[float]], user_sat: Optional[int]) -> Optional[tuple]:
+    """The arguments negpy_core's `*_from_sensor` share, or None where `_levels` is."""
+    levels = _levels(raw, path, use_camera_wb, user_wb, user_sat)
+    if levels is None:
+        return None
+    (height, width), pattern = _layout(raw)
+    sensor, (top, left) = raw.raw_image, (raw.sizes.top_margin, raw.sizes.left_margin)
+    if top + height > sensor.shape[0] or left + width > sensor.shape[1]:
+        return None
+    return (sensor, (top, left), (height, width), pattern, *levels)
 
 
 def _levels(

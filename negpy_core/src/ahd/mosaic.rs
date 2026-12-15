@@ -1,4 +1,5 @@
-//! The mosaic AHD starts from: black level subtracted, white balance applied.
+//! The mosaic AHD starts from: black level subtracted, white balance applied. Also LibRaw's
+//! half-size image, which is that mosaic with each 2x2 cell made one pixel.
 
 use rayon::prelude::*;
 
@@ -61,6 +62,75 @@ pub fn from_sensor(
         })
         .reduce(|| false, |a, b| a | b);
     lit.then_some(out)
+}
+
+/// Fills `out` with LibRaw's `half_size` image, `width.div_ceil(2)` pixels per row: the mosaic `from_sensor`
+/// makes, with each 2x2 cell as one pixel and its two greens averaged, rounded down. At an odd
+/// edge the colours a cell lacks count as 0, as they do in LibRaw.
+///
+/// `pattern` must be a standard Bayer cell. False if no pixel is above black: `out` is then
+/// not LibRaw's image.
+pub fn half_size(
+    sensor: &[u16],
+    window: Window,
+    pattern: [[u8; 2]; 2],
+    black: [u16; 4],
+    gains: [f32; 4],
+    out: &mut [[u16; 3]],
+) -> bool {
+    let Window {
+        stride,
+        top,
+        left,
+        width,
+        height,
+    } = window;
+    assert!(left + width <= stride && (top + height) * stride <= sensor.len());
+    let half_width = width.div_ceil(2);
+    let red_row = pattern[1].contains(&0) as usize;
+    let red_col = (pattern[red_row][1] == 0) as usize;
+    assert_eq!(out.len(), half_width * height.div_ceil(2));
+    out.par_chunks_mut(half_width)
+        .enumerate()
+        .map_init(
+            || [(); 2].map(|_| vec![[0u16; 2]; half_width]),
+            |rows, (half_row, out)| {
+                let mut lit = false;
+                for (k, scaled) in rows.iter_mut().enumerate() {
+                    let row = half_row * 2 + k;
+                    if row == height {
+                        scaled.fill([0; 2]);
+                        break;
+                    }
+                    let src = &sensor[(top + row) * stride + left..][..width];
+                    let c = pattern[k].map(usize::from);
+                    // An odd row leaves the last value at the 0 it was created with.
+                    let scaled = &mut scaled.as_flattened_mut()[..width];
+                    lit |= scale_row(src, scaled, c.map(|c| black[c]), c.map(|c| gains[c]));
+                }
+                let (red, blue) = (&rows[red_row], &rows[1 - red_row]);
+                if red_col == 0 {
+                    bin_row::<0, 1>(red, blue, out);
+                } else {
+                    bin_row::<1, 0>(red, blue, out);
+                }
+                lit
+            },
+        )
+        .reduce(|| false, |a, b| a | b)
+}
+
+/// One half-size row from the row pairs with red and with blue. Red is in column `R` of its
+/// pairs and blue in column `B`, the other one; the rest are greens.
+fn bin_row<const R: usize, const B: usize>(
+    red: &[[u16; 2]],
+    blue: &[[u16; 2]],
+    out: &mut [[u16; 3]],
+) {
+    for ((o, r), b) in out.iter_mut().zip(red).zip(blue) {
+        let green = (r[B] as u32 + b[R] as u32) >> 1;
+        *o = [r[R], green as u16, b[B]];
+    }
 }
 
 /// One row, whose even and odd pixels have the two black levels and gains. True if any pixel is
@@ -139,6 +209,47 @@ mod tests {
         assert_eq!(got.unwrap(), [0, 50, 2, 250, 65535, 400, 0, 400, 30, 400]);
         let dark = from_sensor(&sensor, w, [[0, 1], [3, 2]], [60000; 4], [1.0; 4]);
         assert_eq!(dark, None);
+    }
+
+    #[test]
+    fn half_size_bins_cells() {
+        // 3 x 3 visible pixels at (0, 1) of a 4-wide readout, in all four Bayer cells. The
+        // values are 1-9 above a black level of 10, and the gains tell the colours apart.
+        let sensor = [0, 11, 12, 13, 0, 14, 15, 16, 0, 17, 18, 19];
+        let w = Window {
+            stride: 4,
+            top: 0,
+            left: 1,
+            width: 3,
+            height: 3,
+        };
+        let gains = [1.0, 10.0, 100.0, 1000.0];
+        let mut out = [[7u16; 3]; 4];
+        type Case = ([[u8; 2]; 2], [[u16; 3]; 4]);
+        let cases: [Case; 4] = [
+            (
+                [[0, 1], [3, 2]],
+                [[1, 2010, 500], [3, 3000, 0], [7, 40, 0], [9, 0, 0]],
+            ),
+            (
+                [[2, 1], [3, 0]],
+                [[5, 2010, 100], [0, 3000, 300], [0, 40, 700], [0, 0, 900]],
+            ),
+            (
+                [[1, 0], [2, 3]],
+                [[2, 2505, 400], [0, 15, 600], [8, 35, 0], [0, 45, 0]],
+            ),
+            (
+                [[1, 2], [0, 3]],
+                [[4, 2505, 200], [6, 15, 0], [0, 35, 800], [0, 45, 0]],
+            ),
+        ];
+        for (pattern, want) in cases {
+            assert!(half_size(&sensor, w, pattern, [10; 4], gains, &mut out));
+            assert_eq!(out, want, "{pattern:?}");
+        }
+        let pattern = [[0, 1], [3, 2]];
+        assert!(!half_size(&sensor, w, pattern, [19; 4], gains, &mut out));
     }
 
     #[test]
