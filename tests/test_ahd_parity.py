@@ -147,6 +147,64 @@ def test_uncertain_files_are_left_to_rawpy(tmp_path):
     assert ahd_postprocess(object(), str(path)) is None
 
 
+def test_postprocess_takes_only_plain_ahd_decodes(tmp_path, monkeypatch):
+    """Every other setting goes to rawpy, and either way the result is rawpy's."""
+    path = tmp_path / "s.dng"
+    write_cfa_dng(path, mosaic("edges", 90, 120), CFA["GBRG"])
+    taken = []
+    real = ahd.ahd_postprocess
+    monkeypatch.setattr(ahd, "ahd_postprocess", lambda *a, **k: taken.append(1) or real(*a, **k))
+    plain = dict(FIXED, use_camera_wb=True, user_wb=None, user_sat=None, highlight_mode=0, bright=1.0, half_size=False)
+    cases = [
+        (plain, True),
+        (dict(plain, highlight_mode=5, bright=2.0), False),
+        (dict(plain, half_size=True), False),
+        (dict(plain, demosaic_algorithm=rawpy.DemosaicAlgorithm.VNG), False),
+        (dict(plain, gamma=(2.222, 4.5)), False),
+        (dict(plain, output_bps=8), False),
+        (dict(plain, four_color_rgb=True), False),
+        ({k: v for k, v in plain.items() if k != "user_flip"}, False),
+    ]
+    for settings, fast in cases:
+        taken.clear()
+        with rawpy.imread(str(path)) as r:
+            want = r.postprocess(**settings)
+        with rawpy.imread(str(path)) as r:
+            np.testing.assert_array_equal(ahd.postprocess(r, str(path), **settings), want)
+        assert bool(taken) == fast, settings
+
+
+@pytest.mark.parametrize("black", [(256,), (200, 260, 310, 290)])
+def test_the_app_decodes_match_rawpy(tmp_path, monkeypatch, black):
+    """Export, full-resolution preview, linear export and capture: the same pixels and metadata
+    with the negpy_core decode as with rawpy alone."""
+    from negpy.infrastructure.capture.raw_demosaic import linear_demosaic
+    from negpy.services.export.linear_output import _decode_camera_raw_buffer
+    from negpy.services.rendering.image_processor import ImageProcessor
+    from negpy.services.rendering.preview_manager import PreviewManager
+
+    path = tmp_path / "s.dng"
+    write_cfa_dng(path, mosaic("edges", 301, 402), CFA["RGGB"], black=black)
+
+    def decodes():
+        rgb, meta = ImageProcessor()._decode_sensor_rgb(str(path), linear_raw=False)
+        preview, dims, _ = PreviewManager().load_linear_preview(str(path), full_resolution=True)
+        linear, wb, _, lens = _decode_camera_raw_buffer(str(path))
+        return [rgb, meta["cam_xyz"], meta["camera_wb"], preview, dims, linear, wb, lens, linear_demosaic(str(path))]
+
+    taken = []
+    real = ahd.ahd_postprocess
+    monkeypatch.setattr(ahd, "ahd_postprocess", lambda *a, **k: taken.append(1) or real(*a, **k))
+    got = decodes()
+    assert len(taken) == 4, "a decode did not go through negpy_core"
+    monkeypatch.setattr(ahd, "ahd_postprocess", lambda *a, **k: None)
+    for g, w in zip(got, decodes(), strict=True):
+        if isinstance(w, np.ndarray):
+            np.testing.assert_array_equal(g, w)
+        else:
+            assert g == w
+
+
 CORPUS = os.environ.get("NEGPY_RAW_CORPUS")
 
 

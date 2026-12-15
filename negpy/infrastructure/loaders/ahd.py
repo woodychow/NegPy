@@ -27,6 +27,40 @@ _TIFF_RAWS = {".arw", ".cr2", ".dng", ".nef", ".orf", ".pef", ".rw2"}
 _KNOWN_RAWS = _TIFF_RAWS | {".cr3"}
 
 
+# The `postprocess` settings every full-size NegPy decode uses, and the ones that must be off.
+_FIXED = {
+    "gamma": (1, 1),
+    "no_auto_bright": True,
+    "adjust_maximum_thr": 0.0,
+    "output_bps": 16,
+    "output_color": rawpy.ColorSpace.raw,
+    "user_flip": 0,
+    "demosaic_algorithm": rawpy.DemosaicAlgorithm.AHD,
+}
+_OFF = {"highlight_mode": 0, "bright": 1.0, "half_size": False}
+_FREE = {"use_camera_wb", "user_wb", "user_sat"}
+
+
+def postprocess(raw: Any, path: str, **settings: Any) -> np.ndarray:
+    """`raw.postprocess(**settings)`, the same array, by negpy_core where it can. `path` is the
+    file `raw` was opened from.
+
+    `raw.sizes` may describe a half-size decode afterwards: read it before."""
+    if _is_plain_ahd(settings):
+        rgb = ahd_postprocess(raw, path, **{k: settings[k] for k in _FREE & settings.keys()})
+        if rgb is not None:
+            return rgb
+    return raw.postprocess(**settings)
+
+
+def _is_plain_ahd(settings: dict[str, Any]) -> bool:
+    return (
+        settings.keys() <= _FIXED.keys() | _OFF.keys() | _FREE
+        and all(k in settings and settings[k] == v for k, v in _FIXED.items())
+        and all(settings.get(k, v) == v for k, v in _OFF.items())
+    )
+
+
 def ahd_postprocess(
     raw: Any,
     path: str,
