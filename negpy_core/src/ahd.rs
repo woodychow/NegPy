@@ -7,19 +7,34 @@
 //! Parks and Paul Lee. LibRaw's implementation derives from dcraw.c by Dave Coffin; LibRaw is
 //! copyright LibRaw LLC and licensed LGPL-2.1 or CDDL-1.0.
 //!
-//! Two differences in how it is organised, neither of which changes a value:
+//! It is organised differently, which changes no value:
 //! - LibRaw reads neighbours from `image`, which the combine step of earlier tiles overwrites.
 //!   On a standard Bayer layout every read is of a pixel's own colour, which combine writes
 //!   back unchanged, so this reads a copy of those values (`mosaic`) instead. That leaves each
-//!   tile depending only on inputs nothing writes, so the row bands run in parallel.
-//! - Bands are rows `top + 3 .. top + TS - 3`, exactly the rows one `top` of LibRaw's tile loop
-//!   writes, so each band owns its output rows.
+//!   tile depending only on inputs nothing writes, so bands of tiles run in parallel.
+//! - The tile starting at row `top` writes rows `top + 3 .. top + TS - 3`. A band is one row of
+//!   tiles, so it owns its output rows.
+//! - Tiles are smaller than LibRaw's, and their buffers hold planes, not interleaved pixels.
+//!
+//! So bands share nothing they write: each reads only `mosaic` (taken before any band starts)
+//! and its own tile buffers, and writes only its own tiles and output rows, which it gets as
+//! disjoint `&mut` slices. LibRaw's OpenMP build parallelises the same loop without this: its
+//! tiles read `image` rows that the neighbouring band's combine step is writing.
+//! `same_result_on_one_thread_and_many` checks the result does not depend on scheduling.
+//!
+//! On AArch64, `neon` does the rows in blocks of 8 or 16 pixels, and the scalar code what is too
+//! narrow for a block. `neon_matches_scalar` checks that both give the same values.
 
 use rayon::prelude::*;
 
-/// LIBRAW_AHD_TILE.
-const TS: usize = 512;
-/// LibRaw's tile step: tiles overlap by 6.
+#[cfg(target_arch = "aarch64")]
+mod neon;
+
+/// Tile size. LibRaw uses 512 (LIBRAW_AHD_TILE); the result does not depend on it, since each
+/// tile computes the 3-pixel margin its own output needs. Small tiles stay in cache and give
+/// more, evener bands to share between threads.
+const TS: usize = 160;
+/// Tiles overlap by those margins.
 const STEP: usize = TS - 6;
 
 /// LibRaw's FC(row, col): the colour of a pixel from the `filters` pattern.
@@ -102,17 +117,43 @@ fn cielab(rgb: [u16; 3], cbrt: &[f32], xyz_cam: &[[f32; 4]; 3]) -> [i16; 3] {
 
 /// Per-band scratch: LibRaw's 26 * TS * TS byte tile buffer, split by type.
 struct Tile {
-    rgb: Vec<[u16; 3]>, // [2][TS][TS]
-    lab: Vec<[i16; 3]>, // [2][TS][TS]
-    homo: Vec<[u8; 2]>, // [TS][TS]
+    /// The green step's output: LibRaw keeps it in channel 1 of `rgb`; a plane of its own is
+    /// the same values, cheaper to read in the red/blue step.
+    green: Vec<u16>, // [TS][2][TS]: row, direction, column (`gi`)
+    /// LibRaw interleaves R, G, B (and L, a, b) per pixel; as planes they load and store without
+    /// shuffles. Planes are interleaved by row, not stacked: planes TS * TS apart would share
+    /// cache sets and evict each other.
+    rgb: Vec<u16>, // [TS][2][3][TS]: row, direction, channel, column (`ri`)
+    lab: Vec<i16>, // as rgb
+    homo: Vec<u8>, // as green
+}
+
+/// Row stride of `Tile::green` and `Tile::homo`.
+const GS: usize = 2 * TS;
+/// Row stride of `Tile::rgb` and `Tile::lab`.
+const RS: usize = 6 * TS;
+
+/// Index of direction `d` at tile row `tr`, column `tc` in `Tile::green` and `Tile::homo`.
+#[inline(always)]
+fn gi(d: usize, tr: usize, tc: usize) -> usize {
+    tr * GS + d * TS + tc
+}
+
+/// Index of channel `k` of direction `d` at tile row `tr`, column `tc` in `Tile::rgb`, `lab`.
+#[inline(always)]
+fn ri(d: usize, k: usize, tr: usize, tc: usize) -> usize {
+    tr * RS + (d * 3 + k) * TS + tc
 }
 
 impl Tile {
     fn new() -> Self {
         Tile {
-            rgb: vec![[0; 3]; 2 * TS * TS],
-            lab: vec![[0; 3]; 2 * TS * TS],
-            homo: vec![[0; 2]; TS * TS],
+            // Padding: NEON blocks load whole vectors, so on the last row they read (but never
+            // use) a couple of values past the last column.
+            green: vec![0; 2 * TS * TS + 16],
+            rgb: vec![0; 6 * TS * TS],
+            lab: vec![0; 6 * TS * TS],
+            homo: vec![0; 2 * TS * TS],
         }
     }
 }
@@ -122,8 +163,11 @@ struct Ctx<'a> {
     width: usize,
     height: usize,
     filters: u32,
-    cbrt: &'a [f32],
+    cbrt: &'a [f32; 0x10000],
     xyz_cam: &'a [[f32; 4]; 3],
+    /// Use the NEON code (AArch64 only); false runs everything in scalar code.
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    simd: bool,
 }
 
 impl Ctx<'_> {
@@ -144,82 +188,143 @@ impl Ctx<'_> {
         let collimit = (left + TS).min(self.width - 2);
         for row in top..rowlimit {
             let mut col = left + (self.fc(row, left) & 1);
+            #[cfg(target_arch = "aarch64")]
+            if self.simd {
+                // SAFETY: NEON is always present on AArch64.
+                let mut run =
+                    |c| unsafe { self.green_row(row, left, c, collimit, row - top, &mut t.green) };
+                let first = col;
+                col = run(first);
+                // Finish with one block overlapping the last (same red/blue columns, so the same
+                // parity as `first`); see `neon` on why repeating pixels is safe.
+                if col > first {
+                    let last = collimit.min(left + TS - 1) - 15;
+                    let last = last - (last - first) % 2;
+                    if last + 16 > col {
+                        col = run(last);
+                    }
+                }
+            }
             while col < collimit {
                 let (l, ctr, r) = (self.m(row, col - 1), self.m(row, col), self.m(row, col + 1));
                 let val = ((l + ctr + r) * 2 - self.m(row, col - 2) - self.m(row, col + 2)) >> 2;
-                let i = (row - top) * TS + (col - left);
-                t.rgb[i][1] = ulim(val, l, r) as u16;
+                let (tr, tc) = (row - top, col - left);
+                t.green[gi(0, tr, tc)] = ulim(val, l, r) as u16;
                 let (u, d) = (self.m(row - 1, col), self.m(row + 1, col));
                 let val = ((u + ctr + d) * 2 - self.m(row - 2, col) - self.m(row + 2, col)) >> 2;
-                t.rgb[TS * TS + i][1] = ulim(val, u, d) as u16;
+                t.green[gi(1, tr, tc)] = ulim(val, u, d) as u16;
                 col += 2;
             }
         }
     }
 
-    /// ahd_interpolate_r_and_b_in_rgb_and_convert_to_cielab, for one direction.
-    fn r_and_b(&self, top: usize, left: usize, rgb: &mut [[u16; 3]], lab: &mut [[i16; 3]]) {
+    /// ahd_interpolate_r_and_b_in_rgb_and_convert_to_cielab, for both directions.
+    fn r_and_b(&self, top: usize, left: usize, t: &mut Tile) {
         let rowlimit = (top + TS - 1).min(self.height - 3);
         let collimit = (left + TS - 1).min(self.width - 3);
         for row in top + 1..rowlimit {
-            for col in left + 1..collimit {
-                let i = (row - top) * TS + (col - left);
-                // Green estimates from the green step; this step never writes [1] where it reads it.
-                let g = |rgb: &[[u16; 3]], j: usize| rgb[j][1] as i32;
-                let own = self.fc(row, col);
-                let mut c = 2 - own as i32;
-                let val = if c == 1 {
-                    // Green pixel: the colour beside it (t1) and the colour above and below (c).
-                    c = self.fc(row + 1, col) as i32;
-                    let t1 = (2 - c) as usize;
-                    let v = self.m(row, col)
-                        + ((self.m(row, col - 1) + self.m(row, col + 1)
-                            - g(rgb, i - 1)
-                            - g(rgb, i + 1))
-                            >> 1);
-                    rgb[i][t1] = clip(v) as u16;
-                    self.m(row, col)
-                        + ((self.m(row - 1, col) + self.m(row + 1, col)
-                            - g(rgb, i - TS)
-                            - g(rgb, i + TS))
-                            >> 1)
-                } else {
-                    // Red or blue pixel: the other one, from the four diagonal neighbours.
-                    g(rgb, i)
-                        + ((self.m(row - 1, col - 1)
-                            + self.m(row - 1, col + 1)
-                            + self.m(row + 1, col - 1)
-                            + self.m(row + 1, col + 1)
-                            - g(rgb, i - TS - 1)
-                            - g(rgb, i - TS + 1)
-                            - g(rgb, i + TS - 1)
-                            - g(rgb, i + TS + 1)
-                            + 1)
-                            >> 2)
+            #[allow(unused_mut)]
+            let mut start = left + 1;
+            #[cfg(target_arch = "aarch64")]
+            if self.simd {
+                // SAFETY: NEON is always present on AArch64.
+                let mut run = |c| unsafe {
+                    if self.fc(row, c) == 1 {
+                        self.rb_row::<0>(row, row - top, left, c, collimit, t)
+                    } else {
+                        self.rb_row::<1>(row, row - top, left, c, collimit, t)
+                    }
                 };
-                rgb[i][c as usize] = clip(val) as u16;
-                rgb[i][own] = self.m(row, col) as u16;
-                lab[i] = cielab(rgb[i], self.cbrt, self.xyz_cam);
+                let first = start;
+                start = run(first);
+                if start > first && start < collimit {
+                    start = run(collimit - 16); // one block overlapping the last
+                }
+            }
+            for d in 0..2 {
+                for col in start..collimit {
+                    let (tr, tc) = (row - top, col - left);
+                    // Green estimates from the green step, `dr` rows and `dc` columns away.
+                    let i = gi(d, tr, tc) as isize;
+                    let g =
+                        |dr: isize, dc: isize| t.green[(i + dr * GS as isize + dc) as usize] as i32;
+                    let own = self.fc(row, col);
+                    let mut px = [0u16; 3];
+                    if own == 1 {
+                        // Green pixel: the colour beside it (t1) and the colour above and below (c).
+                        let c = self.fc(row + 1, col);
+                        let t1 = 2 - c;
+                        let ctr = self.m(row, col);
+                        let v = ctr
+                            + ((self.m(row, col - 1) + self.m(row, col + 1) - g(0, -1) - g(0, 1))
+                                >> 1);
+                        px[t1] = clip(v) as u16;
+                        let v = ctr
+                            + ((self.m(row - 1, col) + self.m(row + 1, col) - g(-1, 0) - g(1, 0))
+                                >> 1);
+                        px[c] = clip(v) as u16;
+                        px[1] = ctr as u16;
+                    } else {
+                        // Red or blue pixel: the other one, from the four diagonal neighbours.
+                        let c = 2 - own;
+                        let v = g(0, 0)
+                            + ((self.m(row - 1, col - 1)
+                                + self.m(row - 1, col + 1)
+                                + self.m(row + 1, col - 1)
+                                + self.m(row + 1, col + 1)
+                                - g(-1, -1)
+                                - g(-1, 1)
+                                - g(1, -1)
+                                - g(1, 1)
+                                + 1)
+                                >> 2);
+                        px[c] = clip(v) as u16;
+                        px[own] = self.m(row, col) as u16;
+                        px[1] = g(0, 0) as u16;
+                    }
+                    let lab = cielab(px, self.cbrt, self.xyz_cam);
+                    for k in 0..3 {
+                        t.rgb[ri(d, k, tr, tc)] = px[k];
+                        t.lab[ri(d, k, tr, tc)] = lab[k];
+                    }
+                }
             }
         }
     }
 
     /// ahd_interpolate_build_homogeneity_map.
     fn homogeneity(&self, top: usize, left: usize, t: &mut Tile) {
-        t.homo.fill([0; 2]);
+        // LibRaw clears the map first. Combine reads only entries this writes (rows top + 2 ..
+        // rowlimit - 1, columns left + 2 .. collimit - 1), so the clear changes nothing it reads.
         let rowlimit = (top + TS - 2).min(self.height - 4);
         let collimit = (left + TS - 2).min(self.width - 4);
-        let dir: [isize; 4] = [-1, 1, -(TS as isize), TS as isize];
+        let dir: [isize; 4] = [-1, 1, -(RS as isize), RS as isize];
         for row in top + 2..rowlimit {
-            for col in left + 2..collimit {
-                let i = (row - top) * TS + (col - left);
+            #[allow(unused_mut)]
+            let mut start = left + 2;
+            #[cfg(target_arch = "aarch64")]
+            if self.simd {
+                let (first, limit) = (start - left, collimit - left);
+                // SAFETY: NEON is always present on AArch64.
+                let mut run =
+                    |c| unsafe { neon::homo_row(&t.lab, &mut t.homo, row - top, c, limit) };
+                let mut tc = run(first);
+                if tc > first && tc < limit {
+                    tc = run(limit - 8); // one block overlapping the last
+                }
+                start = left + tc;
+            }
+            for col in start..collimit {
+                let (tr, tc) = (row - top, col - left);
                 let mut ldiff = [[0u32; 4]; 2];
                 let mut abdiff = [[0u32; 4]; 2];
+                let lab = |d: usize, off: isize| {
+                    [0, 1, 2].map(|k| t.lab[ri(d, k, tr, tc).wrapping_add_signed(off)])
+                };
                 for d in 0..2 {
-                    let base = d * TS * TS;
-                    let lix = t.lab[base + i];
+                    let lix = lab(d, 0);
                     for k in 0..4 {
-                        let adj = t.lab[(base + i).wrapping_add_signed(dir[k])];
+                        let adj = lab(d, dir[k]);
                         ldiff[d][k] = (lix[0] as i32 - adj[0] as i32).unsigned_abs();
                         // SQR in int: the sum can pass 2^31 and wraps (the C code's int math).
                         let da = lix[1] as i32 - adj[1] as i32;
@@ -234,7 +339,7 @@ impl Ctx<'_> {
                     .max(abdiff[0][1])
                     .min(abdiff[1][2].max(abdiff[1][3]));
                 for d in 0..2 {
-                    t.homo[i][d] = (0..4)
+                    t.homo[gi(d, tr, tc)] = (0..4)
                         .filter(|&k| ldiff[d][k] <= leps && abdiff[d][k] <= abeps)
                         .count() as u8;
                 }
@@ -248,18 +353,35 @@ impl Ctx<'_> {
         let collimit = (left + TS - 3).min(self.width - 5);
         for row in top + 3..rowlimit {
             let tr = row - top;
-            for col in left + 3..collimit {
+            #[allow(unused_mut)]
+            let mut start = left + 3;
+            #[cfg(target_arch = "aarch64")]
+            if self.simd {
+                let o = (row - out_row0) * self.width + left;
+                let (first, limit) = (start - left, collimit - left);
+                // SAFETY: NEON is always present on AArch64.
+                let mut run =
+                    |c| unsafe { neon::combine_row(&t.rgb, &t.homo, tr, c, limit, &mut out[o..]) };
+                let mut tc = run(first);
+                if tc > first && tc < limit {
+                    tc = run(limit - 8); // one block overlapping the last
+                }
+                start = left + tc;
+            }
+            for col in start..collimit {
                 let tc = col - left;
                 let mut hm = [0i32; 2];
                 for (d, h) in hm.iter_mut().enumerate() {
                     for r in tr - 1..=tr + 1 {
                         for c in tc - 1..=tc + 1 {
-                            *h += t.homo[r * TS + c][d] as i32;
+                            *h += t.homo[gi(d, r, c)] as i32;
                         }
                     }
                 }
-                let i = tr * TS + tc;
-                let (a, b) = (t.rgb[i], t.rgb[TS * TS + i]);
+                let (a, b) = (
+                    [0, 1, 2].map(|k| t.rgb[ri(0, k, tr, tc)]),
+                    [0, 1, 2].map(|k| t.rgb[ri(1, k, tr, tc)]),
+                );
                 let pix = &mut out[(row - out_row0) * self.width + col];
                 if hm[0] != hm[1] {
                     let src = if hm[1] > hm[0] { b } else { a };
@@ -285,21 +407,46 @@ pub fn ahd_bayer(
     cbrt: &[f32],
     xyz_cam: &[[f32; 4]; 3],
 ) {
+    run(image, width, height, filters, cbrt, xyz_cam, true)
+}
+
+fn run(
+    image: &mut [[u16; 4]],
+    width: usize,
+    height: usize,
+    filters: u32,
+    cbrt: &[f32],
+    xyz_cam: &[[f32; 4]; 3],
+    simd: bool,
+) {
     assert_eq!(image.len(), width * height);
     assert!(cbrt.len() >= 0x10000);
     // LibRaw's loops `top < height - 5` and `left < width - 5`, from 2: nothing below 8.
     if width < 8 || height < 8 {
         return;
     }
-    let mosaic: Vec<u16> = image
-        .par_chunks(width)
+    let mut mosaic = vec![0u16; width * height];
+    mosaic
+        .par_chunks_mut(width)
+        .zip(image.par_chunks(width))
         .enumerate()
-        .flat_map_iter(|(row, px)| {
-            px.iter()
-                .enumerate()
-                .map(move |(col, p)| p[fc(filters, row, col)])
-        })
-        .collect();
+        .for_each(|(row, (m, px))| {
+            let (c0, c1) = (fc(filters, row, 0), fc(filters, row, 1));
+            // SAFETY: NEON is always present on AArch64.
+            #[cfg(target_arch = "aarch64")]
+            let done = unsafe { neon::mosaic_row(px, c0, c1, m) };
+            #[cfg(not(target_arch = "aarch64"))]
+            let done = 0;
+            for (m, p) in m[done..].chunks_mut(2).zip(px[done..].chunks(2)) {
+                m[0] = p[0][c0];
+                if let (Some(m1), Some(p1)) = (m.get_mut(1), p.get(1)) {
+                    *m1 = p1[c1];
+                }
+            }
+        });
+    let cbrt: &[f32; 0x10000] = cbrt[..0x10000]
+        .try_into()
+        .expect("cbrt has 0x10000 entries");
     let ctx = Ctx {
         mosaic: &mosaic,
         width,
@@ -307,9 +454,10 @@ pub fn ahd_bayer(
         filters,
         cbrt,
         xyz_cam,
+        simd,
     };
 
-    // Band k is LibRaw's `top = 2 + STEP * k`, which writes rows top + 3 .. top + TS - 3.
+    // Band k is the tiles at `top = 2 + STEP * k`, which write rows top + 3 .. top + TS - 3.
     let (_, rows) = image.split_at_mut(5 * width);
     rows.par_chunks_mut(STEP * width)
         .enumerate()
@@ -322,10 +470,7 @@ pub fn ahd_bayer(
             let mut left = 2;
             while left < width - 5 {
                 ctx.green(top, left, &mut t);
-                let (rgb0, rgb1) = t.rgb.split_at_mut(TS * TS);
-                let (lab0, lab1) = t.lab.split_at_mut(TS * TS);
-                ctx.r_and_b(top, left, rgb0, lab0);
-                ctx.r_and_b(top, left, rgb1, lab1);
+                ctx.r_and_b(top, left, &mut t);
                 ctx.homogeneity(top, left, &mut t);
                 ctx.combine(top, left, &t, out, top + 3);
                 left += STEP;
@@ -346,6 +491,81 @@ mod tests {
         // G2 not merged, a pattern that changes over 8 rows, and an all-green cell.
         for f in [0xb4b4b4b4u32, 0x94949416, 0x55555555] {
             assert!(!is_standard_bayer(f), "{f:08x}");
+        }
+    }
+
+    /// A Bayer image (noise, or a smooth scene with hard edges and clipped areas) and tables
+    /// shaped like LibRaw's.
+    fn input(
+        w: usize,
+        h: usize,
+        filters: u32,
+        noise: bool,
+    ) -> (Vec<[u16; 4]>, Vec<f32>, [[f32; 4]; 3]) {
+        let mut s = (w * 31 + h) as u64 | 1;
+        let mut img = vec![[0u16; 4]; w * h];
+        for (i, p) in img.iter_mut().enumerate() {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let (r, c) = (i / w, i % w);
+            p[fc(filters, r, c)] = if noise {
+                (s >> 48) as u16
+            } else if (c / 9 + r / 11) % 5 == 0 {
+                65535
+            } else {
+                (r * 37 + c * 91) as u16 / 2 + (s >> 58) as u16
+            };
+        }
+        let cbrt = (0..0x10000)
+            .map(|i| (i as f32 / 65535.0).powf(1.0 / 3.0).max(0.138))
+            .collect();
+        let xc = [
+            [0.4, 0.35, 0.18, 0.0],
+            [0.21, 0.72, 0.07, 0.0],
+            [0.02, 0.12, 0.95, 0.0],
+        ];
+        (img, cbrt, xc)
+    }
+
+    /// Bands share no data, so the result cannot depend on how many threads run them or in what
+    /// order (LibRaw's own OpenMP AHD can: its tiles read rows a neighbouring band is writing).
+    #[test]
+    fn same_result_on_one_thread_and_many() {
+        let (w, h, filters) = (1500, 1300, 0x6161_6161); // GRBG, several bands of several tiles
+        let (img, cbrt, xc) = input(w, h, filters, true);
+        let run = |threads: usize| {
+            let mut a = img.clone();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| ahd_bayer(&mut a, w, h, filters, &cbrt, &xc));
+            a
+        };
+        let one = run(1);
+        assert!(one != img, "AHD changed nothing");
+        for _ in 0..3 {
+            assert!(run(8) == one);
+        }
+    }
+
+    /// The NEON code against the scalar code, which other architectures run: all four layouts,
+    /// and widths that leave every remainder after the blocks and tiles.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn neon_matches_scalar() {
+        for filters in [0x9494_9494, 0x1616_1616, 0x6161_6161, 0x4949_4949] {
+            for w in (8..44).chain(TS - 4..TS + 24).chain([STEP * 2 + 11]) {
+                for noise in [true, false] {
+                    let h = 8 + w % 37 + if w % 3 == 0 { TS } else { 0 };
+                    let (img, cbrt, xc) = input(w, h, filters, noise);
+                    let (mut a, mut b) = (img.clone(), img);
+                    super::run(&mut a, w, h, filters, &cbrt, &xc, true);
+                    super::run(&mut b, w, h, filters, &cbrt, &xc, false);
+                    assert!(a == b, "{filters:08x} {w}x{h} noise {noise}");
+                }
+            }
         }
     }
 
