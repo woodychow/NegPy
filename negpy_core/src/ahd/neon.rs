@@ -8,8 +8,7 @@
 //! is inside those buffers, then loads and stores through pointers without further checks.
 //!
 //! The caller finishes a row with one more block that ends at the row's end and repeats some
-//! pixels. That gives the same values: each step writes only buffers it does not read (the
-//! combine step reads back only image channel 3, which it leaves alone).
+//! pixels. That gives the same values: each step writes only buffers it does not read.
 
 use std::arch::aarch64::*;
 
@@ -67,26 +66,6 @@ fn shr<const N: i32>(a: I32x8) -> I32x8 {
 fn clip_add(a: uint16x8_t, b: I32x8) -> uint16x8_t {
     let v = add(wide(a), b);
     vqmovun_high_s32(vqmovun_s32(v.0), v.1)
-}
-
-// ---- mosaic ----
-
-/// out[i] = px[i][c0] for even i, px[i][c1] for odd i, over whole blocks of 8; returns how many
-/// values it wrote.
-#[target_feature(enable = "neon")]
-pub(super) fn mosaic_row(px: &[[u16; 4]], c0: usize, c1: usize, out: &mut [u16]) -> usize {
-    let n = px.len().min(out.len()) / 8 * 8;
-    // 0xffff in even lanes.
-    let even = vreinterpretq_u16_u32(vdupq_n_u32(0xffff));
-    for i in (0..n).step_by(8) {
-        // SAFETY: i + 8 <= n, the length of both slices or less.
-        unsafe {
-            let q = vld4q_u16(px.as_ptr().add(i) as *const u16);
-            let q = [q.0, q.1, q.2, q.3];
-            vst1q_u16(out.as_mut_ptr().add(i), vbslq_u16(even, q[c0], q[c1]));
-        }
-    }
-    n
 }
 
 // ---- green ----
@@ -496,8 +475,7 @@ pub(super) fn homo_row(
 
 /// Combine for tile row `tr` from column `tc` up to `tclimit`, into `out` (the image row's
 /// pixels from tile column 0): the direction with the larger 3x3 homogeneity sum, or
-/// (rgb0 + rgb1) >> 1 per channel on a tie. Sums are at most 36, so they stay in u8. Channel 3
-/// of the image is written back unchanged.
+/// (rgb0 + rgb1) >> 1 per channel on a tie. Sums are at most 36, so they stay in u8.
 #[target_feature(enable = "neon")]
 pub(super) fn combine_row(
     rgb: &[u16],
@@ -505,7 +483,7 @@ pub(super) fn combine_row(
     tr: usize,
     mut tc: usize,
     tclimit: usize,
-    out: &mut [[u16; 4]],
+    out: &mut [[u16; 3]],
 ) -> usize {
     if tc + 8 > tclimit {
         return tc;
@@ -538,9 +516,7 @@ pub(super) fn combine_row(
                 vbslq_u16(eq, vhaddq_u16(a, b), vbslq_u16(gt, b, a))
             };
             let o = out.as_mut_ptr().add(tc) as *mut u16;
-            let mut px = vld4q_u16(o);
-            (px.0, px.1, px.2) = (pick(0), pick(1), pick(2));
-            vst4q_u16(o, px);
+            vst3q_u16(o, uint16x8x3_t(pick(0), pick(1), pick(2)));
             tc += 8;
         }
     }

@@ -1,0 +1,163 @@
+"""`ahd_postprocess` against rawpy's own AHD decode. The output must be identical, every value.
+
+Inputs are synthetic Bayer DNGs written here (all four CFA layouts, odd sizes, sizes on both sides
+of the AHD tiles, per-cell black levels, and content that exercises the interpolation and clamps),
+so the test runs anywhere. Set NEGPY_RAW_CORPUS to a folder of camera raws to check those as well.
+"""
+
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+import rawpy
+import tifffile
+
+from negpy.infrastructure.loaders import ahd
+from negpy.infrastructure.loaders.ahd import ahd_postprocess, libraw_rgb_cam
+
+FIXED = dict(
+    gamma=(1, 1),
+    no_auto_bright=True,
+    adjust_maximum_thr=0.0,
+    output_bps=16,
+    output_color=rawpy.ColorSpace.raw,
+    user_flip=0,
+    demosaic_algorithm=rawpy.DemosaicAlgorithm.AHD,
+)
+SETTINGS = {
+    "camera wb": dict(use_camera_wb=True),
+    "unit wb, user_sat": dict(user_wb=[1, 1, 1, 1], user_sat=12000),
+    "daylight wb": dict(),
+}
+CFA = {"RGGB": (0, 1, 1, 2), "BGGR": (2, 1, 1, 0), "GRBG": (1, 0, 2, 1), "GBRG": (1, 2, 0, 1)}
+
+
+def _rational(x: float) -> tuple[int, int]:
+    return int(round(x * 10000)), 10000
+
+
+def write_cfa_dng(
+    path: Path, mosaic: np.ndarray, cfa: tuple[int, int, int, int], black: tuple[int, ...] = (256,), white: int = 16383
+) -> None:
+    """A minimal Bayer DNG that LibRaw decodes: 2x2 CFA, black and white level, a colour matrix
+    and an as-shot white balance."""
+    xyz_to_cam = [0.6, -0.1, -0.05, -0.4, 1.3, 0.1, -0.05, 0.2, 0.6]
+    tags = [
+        (271, "s", 0, "NegPy", True),
+        (272, "s", 0, "Synthetic", True),
+        (50706, "B", 4, (1, 4, 0, 0), True),
+        (50707, "B", 4, (1, 1, 0, 0), True),
+        (50708, "s", 0, "NegPy Synthetic", True),
+        (33421, "H", 2, (2, 2), True),
+        (33422, "B", 4, cfa, True),
+        (50710, "B", 3, (0, 1, 2), True),
+        (50711, "H", 1, 1, True),
+        *([(50713, "H", 2, (2, 2), True)] if len(black) == 4 else []),
+        (50714, "I", len(black), black, True),
+        (50717, "I", 1, white, True),
+        (50721, "2i", 9, tuple(v for x in xyz_to_cam for v in _rational(x)), True),
+        (50778, "H", 1, 21, True),
+        (50728, "2I", 3, tuple(v for x in (0.5, 1.0, 0.7) for v in _rational(x)), True),
+    ]
+    tifffile.imwrite(path, mosaic, photometric=32803, extratags=tags, subfiletype=0)
+
+
+def mosaic(content: str, h: int, w: int) -> np.ndarray:
+    rng = np.random.default_rng(h * 7919 + w)
+    if content == "random":
+        # Full range, below black and above white included: every clamp and wrap is reached.
+        return rng.integers(0, 16384, size=(h, w), dtype=np.uint16)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float64)
+    smooth = 256 + 15000 * (0.5 + 0.5 * np.sin(xx / 37.0) * np.cos(yy / 23.0))
+    img = smooth + rng.normal(0, 40, size=(h, w))
+    # Hard edges and clipped blocks, where the two AHD directions disagree.
+    img[h // 4 : h // 2, :] = np.where((xx[h // 4 : h // 2, :] // 9) % 2 == 0, 16383, 300)
+    img[:, w // 3 : w // 3 + 5] = 16383
+    return np.clip(img, 0, 16383).astype(np.uint16)
+
+
+def compare(path: Path, kw: dict) -> bool:
+    """Whether negpy_core handled the file; what it returns must equal rawpy's decode."""
+    with rawpy.imread(str(path)) as r:
+        want = r.postprocess(**FIXED, **kw)
+    with rawpy.imread(str(path)) as r:
+        got = ahd_postprocess(r, str(path), **kw)
+    if got is None:
+        return False
+    assert got.dtype == want.dtype and got.shape == want.shape
+    diff = np.argwhere(got != want)
+    assert diff.size == 0, f"{len(diff)} values differ, first at {diff[0].tolist()}: {got[tuple(diff[0])]} vs {want[tuple(diff[0])]}"
+    return True
+
+
+@pytest.mark.parametrize("cfa", list(CFA))
+@pytest.mark.parametrize("size", [(37, 53), (600, 700), (1031, 517)])
+@pytest.mark.parametrize("content", ["random", "edges"])
+def test_synthetic_bayer_matches_rawpy(tmp_path, cfa, size, content):
+    path = tmp_path / "s.dng"
+    write_cfa_dng(path, mosaic(content, *size), CFA[cfa])
+    for name, kw in SETTINGS.items():
+        assert compare(path, kw), f"{name}: left to rawpy"
+
+
+@pytest.mark.parametrize("content", ["random", "edges"])
+def test_libraw_levels_match_rawpy(tmp_path, monkeypatch, content):
+    """The route for files whose black levels rawpy does not show: LibRaw applies them."""
+    monkeypatch.setattr(ahd, "_levels", lambda *_: None)
+    path = tmp_path / "s.dng"
+    for cfa in CFA.values():
+        write_cfa_dng(path, mosaic(content, 301, 403), cfa)
+        assert all(compare(path, kw) for kw in SETTINGS.values())
+
+
+def test_levels_are_taken_only_when_known(tmp_path):
+    path = tmp_path / "s.dng"
+    kw = (True, None, None)
+    for black, known in [((256,), True), ((200, 260, 310, 290), False)]:
+        write_cfa_dng(path, mosaic("edges", 64, 64), CFA["RGGB"], black=black)
+        with rawpy.imread(str(path)) as r:
+            assert (ahd._levels(r, str(path), *kw) is not None) == known
+            assert ahd._levels(r, str(tmp_path / "s.crw"), *kw) is None
+            assert ahd._levels(r, str(tmp_path / "missing.nef"), *kw) is None
+
+
+def test_an_image_at_black_matches_rawpy(tmp_path):
+    path = tmp_path / "s.dng"
+    write_cfa_dng(path, np.full((64, 80), 256, np.uint16), CFA["RGGB"])
+    for kw in SETTINGS.values():
+        compare(path, kw)
+
+
+def test_black_level_per_cell_position(tmp_path):
+    path = tmp_path / "s.dng"
+    write_cfa_dng(path, mosaic("edges", 200, 300), CFA["GRBG"], black=(200, 260, 310, 290))
+    for kw in SETTINGS.values():
+        assert compare(path, kw)
+
+
+def test_uncertain_files_are_left_to_rawpy(tmp_path):
+    path = tmp_path / "s.dng"
+    write_cfa_dng(path, mosaic("edges", 64, 64), CFA["RGGB"])
+    with rawpy.imread(str(path)) as r:
+        assert libraw_rgb_cam(r, str(path)) is not None
+        # The same file read as another format: its matrix is not the one LibRaw computes.
+        assert libraw_rgb_cam(r, str(tmp_path / "s.nef")) is None
+        assert ahd_postprocess(r, str(tmp_path / "s.nef")) is None
+    assert ahd_postprocess(object(), str(path)) is None
+
+
+CORPUS = os.environ.get("NEGPY_RAW_CORPUS")
+
+
+@pytest.mark.skipif(not CORPUS, reason="set NEGPY_RAW_CORPUS to a folder of camera raws")
+def test_camera_raws_match_rawpy():
+    files = sorted(p for p in Path(CORPUS or ".").iterdir() if p.is_file())
+    assert files, "NEGPY_RAW_CORPUS has no files"
+    for p in files:
+        for name, kw in SETTINGS.items():
+            try:
+                done = compare(p, kw)
+            except AssertionError as e:
+                raise AssertionError(f"{p.name}, {name}: {e}") from None
+            print(f"{p.name}, {name}: {'negpy_core' if done else 'left to rawpy'}")

@@ -1,22 +1,28 @@
-//! Port of LibRaw 0.22.1's AHD demosaic (`src/demosaic/ahd_demosaic.cpp`), run from LibRaw's
-//! `interpolate_bayer_cb` hook (see `cpp/negpy_libraw.cpp`). It must give the same image as
-//! LibRaw's own `ahd_interpolate()` bit for bit, so it follows that code step by step: the same
-//! tiles, integer widths, shifts and clamps, and the same float operations in the same order.
+//! Port of LibRaw 0.22.1's AHD demosaic (`src/demosaic/ahd_demosaic.cpp`) and of the steps it
+//! needs around it (`setup`). It must give the same image as rawpy's AHD decode bit for bit, so
+//! it follows that code step by step: the same integer widths, shifts and clamps, and the same
+//! float operations in the same order.
+//!
+//! The input is a mosaic after black subtraction and white balance. `mosaic::from_sensor` makes
+//! it from the sensor values as LibRaw does. Where rawpy does not expose all that takes,
+//! `mosaic::from_cells` takes LibRaw's own, which rawpy returns from a `half_size`,
+//! `four_color_rgb` decode: one pixel per 2x2 cell holding its R, G, B and second G.
+//! `negpy/infrastructure/loaders/ahd.py` chooses.
 //!
 //! Adaptive Homogeneity-Directed interpolation is based on the work of Keigo Hirakawa, Thomas
 //! Parks and Paul Lee. LibRaw's implementation derives from dcraw.c by Dave Coffin; LibRaw is
 //! copyright LibRaw LLC and licensed LGPL-2.1 or CDDL-1.0.
 //!
 //! It is organised differently, which changes no value:
-//! - LibRaw reads neighbours from `image`, which the combine step of earlier tiles overwrites.
-//!   On a standard Bayer layout every read is of a pixel's own colour, which combine writes
-//!   back unchanged, so this reads a copy of those values (`mosaic`) instead. That leaves each
-//!   tile depending only on inputs nothing writes, so bands of tiles run in parallel.
+//! - LibRaw demosaics in place and reads neighbours from pixels that earlier tiles overwrote.
+//!   On a standard Bayer layout every read is of a pixel's own colour, which those tiles write
+//!   back unchanged, so this reads a separate `mosaic` that nothing writes. Bands of tiles can
+//!   then run in parallel.
 //! - The tile starting at row `top` writes rows `top + 3 .. top + TS - 3`. A band is one row of
 //!   tiles, so it owns its output rows.
 //! - Tiles are smaller than LibRaw's, and their buffers hold planes, not interleaved pixels.
 //!
-//! So bands share nothing they write: each reads only `mosaic` (taken before any band starts)
+//! So bands share nothing they write: each reads only `mosaic` (complete before any band starts)
 //! and its own tile buffers, and writes only its own tiles and output rows, which it gets as
 //! disjoint `&mut` slices. LibRaw's OpenMP build parallelises the same loop without this: its
 //! tiles read `image` rows that the neighbouring band's combine step is writing.
@@ -25,10 +31,14 @@
 //! On AArch64, `neon` does the rows in blocks of 8 or 16 pixels, and the scalar code what is too
 //! narrow for a block. `neon_matches_scalar` checks that both give the same values.
 
+use std::cmp::Ordering;
+
 use rayon::prelude::*;
 
+pub mod mosaic;
 #[cfg(target_arch = "aarch64")]
 mod neon;
+pub mod setup;
 
 /// Tile size. LibRaw uses 512 (LIBRAW_AHD_TILE); the result does not depend on it, since each
 /// tile computes the 3-pixel margin its own output needs. Small tiles stay in cache and give
@@ -36,6 +46,9 @@ mod neon;
 const TS: usize = 160;
 /// Tiles overlap by those margins.
 const STEP: usize = TS - 6;
+
+/// The outer pixels AHD does not reach; LibRaw fills them with border_interpolate.
+const BORDER: usize = 5;
 
 /// LibRaw's FC(row, col): the colour of a pixel from the `filters` pattern.
 #[inline(always)]
@@ -347,8 +360,39 @@ impl Ctx<'_> {
         }
     }
 
+    /// border_interpolate(BORDER): in the outer pixels, which no tile writes, each missing colour
+    /// is the mean of its samples in the 3x3 neighbourhood.
+    fn border(&self, out: &mut [[u16; 3]]) {
+        let (w, h) = (self.width, self.height);
+        for row in 0..h {
+            let mut col = 0;
+            while col < w {
+                if col == BORDER && (BORDER..h - BORDER).contains(&row) {
+                    col = w - BORDER;
+                }
+                let (mut sum, mut n) = ([0u32; 3], [0u32; 3]);
+                for y in row.saturating_sub(1)..(row + 2).min(h) {
+                    for x in col.saturating_sub(1)..(col + 2).min(w) {
+                        let f = self.fc(y, x);
+                        sum[f] += self.m(y, x) as u32;
+                        n[f] += 1;
+                    }
+                }
+                let own = self.fc(row, col);
+                out[row * w + col] = [0, 1, 2].map(|c| {
+                    if c == own {
+                        self.m(row, col) as u16
+                    } else {
+                        sum[c].checked_div(n[c]).unwrap_or(0) as u16
+                    }
+                });
+                col += 1;
+            }
+        }
+    }
+
     /// ahd_interpolate_combine_homogeneous_pixels. `out` holds image rows from `out_row0`.
-    fn combine(&self, top: usize, left: usize, t: &Tile, out: &mut [[u16; 4]], out_row0: usize) {
+    fn combine(&self, top: usize, left: usize, t: &Tile, out: &mut [[u16; 3]], out_row0: usize) {
         let rowlimit = (top + TS - 3).min(self.height - 5);
         let collimit = (left + TS - 3).min(self.width - 5);
         for row in top + 3..rowlimit {
@@ -382,93 +426,90 @@ impl Ctx<'_> {
                     [0, 1, 2].map(|k| t.rgb[ri(0, k, tr, tc)]),
                     [0, 1, 2].map(|k| t.rgb[ri(1, k, tr, tc)]),
                 );
-                let pix = &mut out[(row - out_row0) * self.width + col];
-                if hm[0] != hm[1] {
-                    let src = if hm[1] > hm[0] { b } else { a };
-                    pix[..3].copy_from_slice(&src);
-                } else {
-                    for c in 0..3 {
-                        pix[c] = ((a[c] as i32 + b[c] as i32) >> 1) as u16;
-                    }
-                }
+                out[(row - out_row0) * self.width + col] = match hm[0].cmp(&hm[1]) {
+                    Ordering::Greater => a,
+                    Ordering::Less => b,
+                    Ordering::Equal => [0, 1, 2].map(|c| ((a[c] as i32 + b[c] as i32) >> 1) as u16),
+                };
             }
         }
     }
 }
 
-/// LibRaw's AHD tile loop on `image` (height x width pixels, 4 channels), after LibRaw has run
-/// `cielab(0, 0)` and `border_interpolate(5)`. `cbrt` and `xyz_cam` are LibRaw's tables from
-/// that `cielab(0, 0)` call. The caller checks `is_standard_bayer(filters)`.
-pub fn ahd_bayer(
-    image: &mut [[u16; 4]],
+/// The smallest side this handles; LibRaw's border fill and tiles overlap oddly below it.
+pub const MIN_SIDE: usize = 16;
+
+/// AHD demosaic of a `width` pixel wide Bayer `mosaic` into `out`. `pattern[row & 1][col & 1]`
+/// is each pixel's colour: 0 (R), 1 (G), 2 (B) or 3 (second G). `rgb_cam` is LibRaw's camera
+/// matrix (`setup::rgb_cam`).
+///
+/// # Panics
+/// If the sizes do not match, a side is below `MIN_SIDE`, or `pattern` is not standard Bayer
+/// with a second green (`cell_filters`).
+pub fn demosaic(
+    mosaic: &[u16],
     width: usize,
-    height: usize,
-    filters: u32,
-    cbrt: &[f32],
-    xyz_cam: &[[f32; 4]; 3],
+    pattern: [[u8; 2]; 2],
+    rgb_cam: &[[f32; 3]; 3],
+    out: &mut [[u16; 3]],
 ) {
-    run(image, width, height, filters, cbrt, xyz_cam, true)
+    run(mosaic, width, pattern, rgb_cam, out, true)
+}
+
+/// LibRaw's `filters` for a 2x2 pattern once the second green counts as green, or None unless
+/// the pattern holds each of R, G, B and second G once, with the greens on a diagonal.
+pub fn cell_filters(pattern: [[u8; 2]; 2]) -> Option<u32> {
+    let [[a, b], [c, d]] = pattern;
+    let mut seen = [a, b, c, d];
+    seen.sort();
+    if seen != [0, 1, 2, 3] {
+        return None;
+    }
+    let cell = [a, b, c, d]
+        .iter()
+        .rev()
+        .fold(0u32, |f, &c| f << 2 | if c == 3 { 1 } else { c as u32 });
+    let filters = cell * 0x0101_0101;
+    // The pattern repeats every 2 rows, filters every 8 rows of 2 columns.
+    is_standard_bayer(filters).then_some(filters)
 }
 
 fn run(
-    image: &mut [[u16; 4]],
+    mosaic: &[u16],
     width: usize,
-    height: usize,
-    filters: u32,
-    cbrt: &[f32],
-    xyz_cam: &[[f32; 4]; 3],
+    pattern: [[u8; 2]; 2],
+    rgb_cam: &[[f32; 3]; 3],
+    out: &mut [[u16; 3]],
     simd: bool,
 ) {
-    assert_eq!(image.len(), width * height);
-    assert!(cbrt.len() >= 0x10000);
-    // LibRaw's loops `top < height - 5` and `left < width - 5`, from 2: nothing below 8.
-    if width < 8 || height < 8 {
-        return;
-    }
-    let mut mosaic = vec![0u16; width * height];
-    mosaic
-        .par_chunks_mut(width)
-        .zip(image.par_chunks(width))
-        .enumerate()
-        .for_each(|(row, (m, px))| {
-            let (c0, c1) = (fc(filters, row, 0), fc(filters, row, 1));
-            // SAFETY: NEON is always present on AArch64.
-            #[cfg(target_arch = "aarch64")]
-            let done = unsafe { neon::mosaic_row(px, c0, c1, m) };
-            #[cfg(not(target_arch = "aarch64"))]
-            let done = 0;
-            for (m, p) in m[done..].chunks_mut(2).zip(px[done..].chunks(2)) {
-                m[0] = p[0][c0];
-                if let (Some(m1), Some(p1)) = (m.get_mut(1), p.get(1)) {
-                    *m1 = p1[c1];
-                }
-            }
-        });
-    let cbrt: &[f32; 0x10000] = cbrt[..0x10000]
-        .try_into()
-        .expect("cbrt has 0x10000 entries");
+    let filters = cell_filters(pattern).expect("a standard Bayer pattern");
+    let height = mosaic.len() / width;
+    assert!(width >= MIN_SIDE && height >= MIN_SIDE);
+    assert!(mosaic.len() == width * height && out.len() == mosaic.len());
+
     let ctx = Ctx {
-        mosaic: &mosaic,
+        mosaic,
         width,
         height,
         filters,
-        cbrt,
-        xyz_cam,
+        cbrt: setup::cbrt_table(),
+        xyz_cam: &setup::xyz_cam(rgb_cam),
         simd,
     };
+    ctx.border(out);
 
     // Band k is the tiles at `top = 2 + STEP * k`, which write rows top + 3 .. top + TS - 3.
-    let (_, rows) = image.split_at_mut(5 * width);
+    let (_, rows) = out.split_at_mut(BORDER * width);
     rows.par_chunks_mut(STEP * width)
         .enumerate()
         .for_each(|(k, out)| {
             let top = 2 + STEP * k;
-            if top >= height - 5 {
+            if top >= height - BORDER {
                 return;
             }
             let mut t = Tile::new();
             let mut left = 2;
-            while left < width - 5 {
+            while left < width - BORDER {
                 ctx.green(top, left, &mut t);
                 ctx.r_and_b(top, left, &mut t);
                 ctx.homogeneity(top, left, &mut t);
@@ -494,57 +535,68 @@ mod tests {
         }
     }
 
-    /// A Bayer image (noise, or a smooth scene with hard edges and clipped areas) and tables
-    /// shaped like LibRaw's.
-    fn input(
-        w: usize,
-        h: usize,
-        filters: u32,
-        noise: bool,
-    ) -> (Vec<[u16; 4]>, Vec<f32>, [[f32; 4]; 3]) {
-        let mut s = (w * 31 + h) as u64 | 1;
-        let mut img = vec![[0u16; 4]; w * h];
-        for (i, p) in img.iter_mut().enumerate() {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            let (r, c) = (i / w, i % w);
-            p[fc(filters, r, c)] = if noise {
-                (s >> 48) as u16
-            } else if (c / 9 + r / 11) % 5 == 0 {
-                65535
-            } else {
-                (r * 37 + c * 91) as u16 / 2 + (s >> 58) as u16
-            };
+    const LAYOUTS: [[[u8; 2]; 2]; 4] = [
+        [[0, 1], [3, 2]],
+        [[2, 3], [1, 0]],
+        [[1, 0], [2, 3]],
+        [[1, 2], [0, 3]],
+    ];
+
+    /// A camera matrix of typical size.
+    const RGB_CAM: [[f32; 3]; 3] = [[1.8, -0.7, -0.1], [-0.2, 1.6, -0.4], [0.0, -0.6, 1.6]];
+
+    #[test]
+    fn cell_patterns() {
+        assert_eq!(cell_filters(LAYOUTS[0]), Some(0x9494_9494));
+        assert_eq!(cell_filters(LAYOUTS[1]), Some(0x1616_1616));
+        assert_eq!(cell_filters(LAYOUTS[2]), Some(0x6161_6161));
+        assert_eq!(cell_filters(LAYOUTS[3]), Some(0x4949_4949));
+        // One green index for both greens (the cell then lost one), greens side by side, 4 colours.
+        for p in [[[0, 1], [1, 2]], [[1, 3], [0, 2]], [[0, 1], [4, 2]]] {
+            assert_eq!(cell_filters(p), None, "{p:?}");
         }
-        let cbrt = (0..0x10000)
-            .map(|i| (i as f32 / 65535.0).powf(1.0 / 3.0).max(0.138))
-            .collect();
-        let xc = [
-            [0.4, 0.35, 0.18, 0.0],
-            [0.21, 0.72, 0.07, 0.0],
-            [0.02, 0.12, 0.95, 0.0],
-        ];
-        (img, cbrt, xc)
+    }
+
+    /// A w x h mosaic: noise, or a smooth scene with hard edges and clipped areas.
+    fn input(w: usize, h: usize, noise: bool) -> Vec<u16> {
+        let mut s = (w * 31 + h) as u64 | 1;
+        (0..w * h)
+            .map(|i| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let (r, c) = (i / w, i % w);
+                if noise {
+                    (s >> 48) as u16
+                } else if (c / 9 + r / 11) % 5 == 0 {
+                    65535
+                } else {
+                    ((r * 37 + c * 91) % 30000) as u16 + (s >> 58) as u16
+                }
+            })
+            .collect()
+    }
+
+    fn demosaiced(mosaic: &[u16], w: usize, pattern: [[u8; 2]; 2], simd: bool) -> Vec<[u16; 3]> {
+        let mut out = vec![[0; 3]; mosaic.len()];
+        super::run(mosaic, w, pattern, &RGB_CAM, &mut out, simd);
+        out
     }
 
     /// Bands share no data, so the result cannot depend on how many threads run them or in what
     /// order (LibRaw's own OpenMP AHD can: its tiles read rows a neighbouring band is writing).
     #[test]
     fn same_result_on_one_thread_and_many() {
-        let (w, h, filters) = (1500, 1300, 0x6161_6161); // GRBG, several bands of several tiles
-        let (img, cbrt, xc) = input(w, h, filters, true);
+        let (w, h) = (1500, 1300); // several bands of several tiles
+        let mosaic = input(w, h, true);
         let run = |threads: usize| {
-            let mut a = img.clone();
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .unwrap();
-            pool.install(|| ahd_bayer(&mut a, w, h, filters, &cbrt, &xc));
-            a
+            pool.install(|| demosaiced(&mosaic, w, LAYOUTS[2], true))
         };
         let one = run(1);
-        assert!(one != img, "AHD changed nothing");
         for _ in 0..3 {
             assert!(run(8) == one);
         }
@@ -555,15 +607,13 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn neon_matches_scalar() {
-        for filters in [0x9494_9494, 0x1616_1616, 0x6161_6161, 0x4949_4949] {
-            for w in (8..44).chain(TS - 4..TS + 24).chain([STEP * 2 + 11]) {
+        for pattern in LAYOUTS {
+            for w in (MIN_SIDE..52).chain(TS - 4..TS + 24).chain([STEP * 2 + 11]) {
                 for noise in [true, false] {
-                    let h = 8 + w % 37 + if w % 3 == 0 { TS } else { 0 };
-                    let (img, cbrt, xc) = input(w, h, filters, noise);
-                    let (mut a, mut b) = (img.clone(), img);
-                    super::run(&mut a, w, h, filters, &cbrt, &xc, true);
-                    super::run(&mut b, w, h, filters, &cbrt, &xc, false);
-                    assert!(a == b, "{filters:08x} {w}x{h} noise {noise}");
+                    let h = MIN_SIDE + w % 37 + if w % 3 == 0 { TS } else { 0 };
+                    let mosaic = input(w, h, noise);
+                    let [a, b] = [true, false].map(|simd| demosaiced(&mosaic, w, pattern, simd));
+                    assert!(a == b, "{pattern:?} {w}x{h} noise {noise}");
                 }
             }
         }
