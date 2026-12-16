@@ -603,6 +603,19 @@ def apply_margin_to_roi(
     return int(max(0, ny1)), int(min(h, ny2)), int(max(0, nx1)), int(min(w, nx2))
 
 
+def crop_roi(geometry: GeometryConfig, h: int, w: int, scale_factor: float) -> ROI:
+    """The crop of an h x w transformed frame, the whole of it without one. Auto Crop's rect is
+    already in ``crop_rect``: detection runs before the engines."""
+    rect = geometry.crop_rect
+    if not rect and geometry.crop_to_valid and not geometry.crop_from_auto:
+        rect = compute_geometry_crop_rect(geometry.fine_rotation, geometry.converge_v, geometry.converge_h, w, h)
+    if rect:
+        return get_manual_rect_coords((h, w), rect, offset_px=geometry.autocrop_offset, scale_factor=scale_factor)
+    if geometry.autocrop_offset > 0:
+        return apply_margin_to_roi((0, h, 0, w), h, w, geometry.autocrop_offset * scale_factor)
+    return (0, h, 0, w)
+
+
 def scale_roi_inset(film_roi: ROI, roi: ROI, factor: float) -> ROI:
     """
     Scales how far a refined ROI sits inside its film box; 1.0 leaves it untouched.

@@ -53,7 +53,7 @@ class TestCanvasBufferRouting(unittest.TestCase):
             ImageCanvas.update_buffer(stub, tex, "Adobe RGB")
 
         self.assertEqual(tex.readbacks, 0, "the GPU display path must not copy pixels to the host")
-        stub.gpu_widget.update_texture.assert_called_once_with(tex)
+        stub.gpu_widget.update_texture.assert_called_once_with(tex, None)
         self.assertIsNone(stub.overlay.update_buffer.call_args[0][0])
 
     def test_cpu_path_reads_back_and_drops_alpha(self):

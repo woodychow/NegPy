@@ -3265,6 +3265,7 @@ class AppController(QObject):
                 self.state.last_metrics["base_positive"] = memo["base_positive"]
                 self.state.last_metrics["content_rect"] = memo.get("content_rect")
                 self.state.last_metrics["render_long_edge"] = memo.get("render_long_edge", 0)
+                self.state.last_metrics["stand_in"] = None
                 self.state.last_metrics["splash"] = False
                 self.state.last_metrics["proof"] = True
                 # A crop preview is never memoized.
@@ -3412,6 +3413,7 @@ class AppController(QObject):
         with self.state.metrics_lock:
             self.state.last_metrics["base_positive"] = raw
             self.state.last_metrics["render_long_edge"] = int(max(raw.shape[:2])) if isinstance(raw, np.ndarray) else 0
+            self.state.last_metrics["stand_in"] = None
             self.state.last_metrics["splash"] = True
             # Every base_positive writer stamps this; the border gate reads it, not the live tool.
             self.state.last_metrics["crop_preview_full"] = self.state.active_tool in UNCROPPED_PREVIEW_TOOLS
@@ -3547,6 +3549,7 @@ class AppController(QObject):
                 source_hash=st.current_file_hash or "preview",
                 first_frame=FirstFrame(buffer, metadata.get("ir_preview"), metadata.get("detect_preview")),
                 first_frame_only=True,
+                full_shape=metadata["full_shape"],
                 load=generation,
                 preview_size=float(max(buffer.shape[:2])),
                 gpu_enabled=st.gpu_enabled,
@@ -8776,6 +8779,7 @@ class AppController(QObject):
             # A memo key marks a plain render of the edit. A diptych renders half by half.
             first_frame=self._first_frame_of_load() if memo_key and dip is None else None,
             load=self._prefetch_gen if memo_key else None,
+            full_shape=self.state.preview_raw.shape[:2],
             preview_size=target_size,
             gpu_enabled=self.state.gpu_enabled,
             # A drag of the edit itself reads metrics back from the proxy, so the Analysis
@@ -9212,6 +9216,7 @@ class AppController(QObject):
             "content_rect": None,
             "crop_preview_full": crop_preview_full,
             "render_long_edge": int(max(buffer.shape[:2])),
+            "stand_in": None,
             "splash": splash,
             "proof": False,
             "interactive": False,

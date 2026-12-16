@@ -51,11 +51,9 @@ from negpy.features.geometry.logic import (
     apply_fine_rotation,
     apply_keystone,
     keystone_inverse_normalized,
-    apply_margin_to_roi,
     apply_radial_distortion,
     compute_distortion_scale,
-    compute_geometry_crop_rect,
-    get_manual_rect_coords,
+    crop_roi,
 )
 from negpy.features.geometry.models import GeometryConfig, crops_frame
 from negpy.features.lab.logic import (
@@ -765,25 +763,7 @@ class GPUEngine:
             # calls, this invariant must be re-checked.
             assert w_rot > 0 and h_rot > 0
             actual_full_dims, orig_shape = (w_rot, h_rot), (h, w)
-            if settings.geometry.crop_rect:
-                roi = get_manual_rect_coords(
-                    (h_rot, w_rot),
-                    settings.geometry.crop_rect,
-                    offset_px=settings.geometry.autocrop_offset,
-                    scale_factor=scale_factor,
-                )
-            elif settings.geometry.crop_to_valid and not settings.geometry.crop_from_auto:
-                valid_rect = compute_geometry_crop_rect(
-                    settings.geometry.fine_rotation, settings.geometry.converge_v, settings.geometry.converge_h, w_rot, h_rot
-                )
-                roi = get_manual_rect_coords(
-                    (h_rot, w_rot), valid_rect, offset_px=settings.geometry.autocrop_offset, scale_factor=scale_factor
-                )
-            elif settings.geometry.autocrop_offset > 0:
-                margin = settings.geometry.autocrop_offset * scale_factor
-                roi = apply_margin_to_roi((0, h_rot, 0, w_rot), h_rot, w_rot, margin)
-            else:
-                roi = (0, h_rot, 0, w_rot)
+            roi = crop_roi(settings.geometry, h_rot, w_rot, scale_factor)
         # roi stays the real crop throughout, for the meter, the contrast mask and the
         # reported overlay -- all of which the crop tool's full_frame preview must still
         # match the CPU engine on. Only the render's own dispatch extent (the late,
@@ -2973,23 +2953,7 @@ class GPUEngine:
 
         rot = settings.geometry.rotation % 4
         w_rot, h_rot = (h, w) if rot in (1, 3) else (w, h)
-        if settings.geometry.crop_rect:
-            roi = get_manual_rect_coords(
-                (h_rot, w_rot),
-                settings.geometry.crop_rect,
-                offset_px=settings.geometry.autocrop_offset,
-                scale_factor=scale_factor,
-            )
-        elif settings.geometry.crop_to_valid and not settings.geometry.crop_from_auto:
-            valid_rect = compute_geometry_crop_rect(
-                settings.geometry.fine_rotation, settings.geometry.converge_v, settings.geometry.converge_h, w_rot, h_rot
-            )
-            roi = get_manual_rect_coords((h_rot, w_rot), valid_rect, offset_px=settings.geometry.autocrop_offset, scale_factor=scale_factor)
-        elif settings.geometry.autocrop_offset > 0:
-            margin = settings.geometry.autocrop_offset * scale_factor
-            roi = apply_margin_to_roi((0, h_rot, 0, w_rot), h_rot, w_rot, margin)
-        else:
-            roi = (0, h_rot, 0, w_rot)
+        roi = crop_roi(settings.geometry, h_rot, w_rot, scale_factor)
         y1, y2, x1, x2 = roi
         crop_w, crop_h = x2 - x1, y2 - y1
 

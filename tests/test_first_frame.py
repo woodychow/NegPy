@@ -246,3 +246,44 @@ def test_an_abandoned_render_paints_nothing_and_starts_the_next(controller):
     controller._on_render_finished(None, {"abandoned": True})
     assert controller.paints == [] and controller.tasks == [queued]
     assert controller._is_rendering and controller._awaits_first_frame
+
+
+# ---- where the canvas puts it ----
+
+
+def test_the_worker_places_a_small_render_and_fits_a_full_one():
+    (_, first), (_, full) = _run(_task(full_shape=FULL), lambda _worker, img: np.zeros_like(img))[1]
+    assert first["stand_in"].size == FULL[::-1] and full["stand_in"] is None
+    drag = replace(_task(full_shape=FULL, interactive=True), buffer=np.zeros((*SMALL, 3), np.float32), first_frame=None)
+    ((_, metrics),) = _run(drag, lambda _worker, img: np.zeros_like(img))[1]
+    assert metrics["stand_in"].size == FULL[::-1]
+
+
+def test_a_render_is_placed_by_the_size_of_the_loaded_frame(controller):
+    assert _load(controller).full_shape == FULL
+    controller._is_rendering = False
+    controller.request_render(readback_metrics=False)
+    assert controller.tasks[-1].buffer.shape[:2] == SMALL and controller.tasks[-1].full_shape == FULL
+
+
+def _placed(c):
+    return c.state.canvas_value("stand_in")
+
+
+def test_a_placement_goes_with_the_pixels_it_was_made_for(controller):
+    c = controller
+    _load(c)
+    c._on_first_frame(_metrics(c, stand_in="here"))
+    assert _placed(c) == "here"
+    c._store_peek_frame(np.zeros((2, 2, 3), np.float32), splash=False, crop_preview_full=False)
+    assert _placed(c) is None
+    c.state.peek_frame = None
+    c._on_splash_preview("/a.arw", np.zeros((2, 2, 3), np.float32), (2, 2), c._prefetch_gen)
+    assert _placed(c) == "here", "a late splash covers nothing"
+    c.state.last_metrics["source_hash"] = "hb"
+    c._on_splash_preview("/a.arw", np.zeros((2, 2, 3), np.float32), (2, 2), c._prefetch_gen)
+    assert _placed(c) is None
+    c.state.last_metrics["stand_in"] = "here"
+    c._render_memo.store("ha", c._render_memo_key(), {"base_positive": np.zeros((*FULL, 3), np.float32)})
+    c.load_file("/a.arw")
+    assert c.state.last_metrics["base_positive"].shape[:2] == FULL and _placed(c) is None

@@ -50,7 +50,8 @@ from negpy.kernel.system.memory import available_system_memory_bytes
 from negpy.kernel.system import timing
 from negpy.services.rendering.image_processor import ImageProcessor, RenderAbandoned, preview_takes_unmix, read_source_base
 from negpy.services.rendering.prefetch_policy import MIN_RAM_RESERVE_BYTES
-from negpy.services.rendering.preview_manager import QuickDecodes
+from negpy.services.rendering.preview_manager import QuickDecodes, full_preview_shape
+from negpy.services.view.stand_in import StandIn, stand_in
 from negpy.features.retouch.logic import downsample_ir
 
 logger = get_logger(__name__)
@@ -175,6 +176,8 @@ class RenderTask:
     first_frame: Optional[FirstFrame] = None
     # The full frame is still loading: render nothing after the first one.
     first_frame_only: bool = False
+    # (height, width) of the buffer a settled render takes, where `buffer` or the first frame is smaller.
+    full_shape: Optional[tuple[int, int]] = None
     # The generation of the load `buffer` came from. Once another has started, the render stops.
     load: Optional[int] = None
     # Decoder XYZ->camera matrix for this source; only the transparency transfer reads it.
@@ -195,6 +198,14 @@ class RenderTask:
     # The roll's clear film base set with the Film Base tool, per-channel log10 transmittance;
     # None lets the rebate reader stand in.
     film_base: Optional[tuple] = None
+
+
+def _stand_in_of(task: RenderTask, buffer: Any, result: Any, metrics: dict) -> Optional[StandIn]:
+    """Where the canvas places the render of a small ``buffer``; None fits it as it is."""
+    if task.full_shape is None or task.diptych is not None or not isinstance(buffer, np.ndarray):
+        return None
+    size = (result.width, result.height) if isinstance(result, GPUTexture) else result.shape[1::-1]
+    return stand_in(task.config.geometry, buffer.shape[:2], task.full_shape, metrics.get("active_roi"), size)
 
 
 @dataclass(frozen=True)
@@ -518,6 +529,7 @@ class RenderWorker(QObject):
         metrics.update(
             base_positive=result,
             render_long_edge=int(max(first.buffer.shape[:2])),
+            stand_in=_stand_in_of(task, first.buffer, result, metrics),
             source_hash=task.source_hash,
             memo_key=task.memo_key,
             crop_preview_full=False,
@@ -601,6 +613,7 @@ class RenderWorker(QObject):
             # Buffer resolution this frame rendered at, so the canvas reports zoom against
             # source pixels rather than against whichever proxy the pipeline was handed.
             metrics["render_long_edge"] = int(max(task.buffer.shape[:2])) if isinstance(task.buffer, np.ndarray) else 0
+            metrics["stand_in"] = _stand_in_of(task, task.buffer, result, metrics)
             # Render identity, so the controller can reject stale/ephemeral bounds writeback.
             metrics["source_hash"] = task.source_hash
             # The config these pixels ran on, so the thumbnail fingerprints what ran, not a later edit.
@@ -1670,10 +1683,10 @@ class PreviewLoadWorker(QObject):
             small = self._cached_small_preview(task) if task.use_splash and task.full_resolution else None
 
             def show(preview) -> None:
-                buffer, _dims, meta = preview
+                buffer, dims, meta = preview
                 if self._is_current(task):
                     self._state.begin_first_frame(task.generation)
-                    self.small_ready.emit(task.file_path, buffer, meta, task.generation)
+                    self.small_ready.emit(task.file_path, buffer, {**meta, "full_shape": full_preview_shape(dims)}, task.generation)
 
             def before_decode(quick: Optional[QuickDecodes]) -> None:
                 if quick is not None and small is None and task.use_splash and task.full_resolution:

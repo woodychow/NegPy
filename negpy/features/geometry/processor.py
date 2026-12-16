@@ -1,14 +1,12 @@
 from negpy.domain.interfaces import PipelineContext
 from negpy.domain.types import ImageBuffer
-from negpy.features.geometry.models import GeometryConfig
+from negpy.features.geometry.models import GeometryConfig, crops_frame
 from negpy.kernel.image.logic import apply_geometry_orientation
 from negpy.features.geometry.logic import (
     apply_fine_rotation,
     apply_keystone,
-    apply_margin_to_roi,
     apply_radial_distortion,
-    compute_geometry_crop_rect,
-    get_manual_rect_coords,
+    crop_roi,
 )
 
 
@@ -46,29 +44,8 @@ class GeometryProcessor:
         # Downstream coordinate mappers (retouch/local) need the same correction.
         context.metrics["distortion_k1"] = self.config.distortion_k1
 
-        # Drawn or detected, the rect is already in crop_rect: ImageProcessor resolves
-        # detection before the engines, never here.
-        if self.config.crop_rect:
-            roi = get_manual_rect_coords(
-                img,
-                self.config.crop_rect,
-                offset_px=self.config.autocrop_offset,
-                scale_factor=context.scale_factor,
-            )
-            context.active_roi = roi
-        elif self.config.crop_to_valid and not self.config.crop_from_auto:
-            h_img, w_img = img.shape[:2]
-            valid_rect = compute_geometry_crop_rect(self.config.fine_rotation, self.config.converge_v, self.config.converge_h, w_img, h_img)
-            context.active_roi = get_manual_rect_coords(
-                img, valid_rect, offset_px=self.config.autocrop_offset, scale_factor=context.scale_factor
-            )
-        elif self.config.autocrop_offset > 0:
-            h_img, w_img = img.shape[:2]
-            margin = self.config.autocrop_offset * context.scale_factor
-            context.active_roi = apply_margin_to_roi((0, h_img, 0, w_img), h_img, w_img, margin)
-        else:
-            context.active_roi = None
-
+        h_img, w_img = img.shape[:2]
+        context.active_roi = crop_roi(self.config, h_img, w_img, context.scale_factor) if crops_frame(self.config) else None
         context.metrics["active_roi"] = context.active_roi
         return img
 

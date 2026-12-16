@@ -132,7 +132,7 @@ def test_the_small_preview_comes_first(dng):
     events = _loaded(dng)
     assert [kind for kind, *_ in events] == ["small", "full"]
     small, full = events[0][1], events[1][1]
-    assert max(small.shape[:2]) < max(full.shape[:2])
+    assert max(small.shape[:2]) < max(full.shape[:2]) and events[0][2]["full_shape"] == full.shape[:2]
     np.testing.assert_array_equal(small, PreviewManager().load_linear_preview(dng, SPACE, use_camera_wb=True)[0])
     np.testing.assert_array_equal(full, _load(dng)[0])
 
@@ -270,7 +270,13 @@ def _start_load(c):
 
 
 def _small(c, generation=None):
-    meta = {"cam_xyz": [[1.0, 0, 0]] * 3, "camera_wb": [2.0, 1.0, 1.5], "orientation": 6, "detect_preview": np.zeros((30, 40), np.float32)}
+    meta = {
+        "cam_xyz": [[1.0, 0, 0]] * 3,
+        "camera_wb": [2.0, 1.0, 1.5],
+        "orientation": 6,
+        "detect_preview": np.zeros((30, 40), np.float32),
+        "full_shape": (90, 120),
+    }
     c._on_small_preview("/a.arw", np.zeros((30, 40, 3), np.float32), meta, c._prefetch_gen if generation is None else generation)
 
 
@@ -281,7 +287,7 @@ def test_the_small_preview_is_rendered_as_a_first_frame(controller):  # noqa: F8
     assert task.first_frame_only and task.load == controller._prefetch_gen
     assert task.memo_key == controller._expected_render_key and task.source_hash == "ha"
     assert task.source_orientation == 6 and task.camera_wb == [2.0, 1.0, 1.5]
-    assert task.first_frame.detect_buffer is not None
+    assert task.first_frame.detect_buffer is not None and task.full_shape == (90, 120)
     assert controller._is_rendering and not controller.preview_load_state._first_frame_out.is_set()
 
 

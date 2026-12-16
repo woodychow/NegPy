@@ -14,6 +14,7 @@ from negpy.infrastructure.display.color_mgmt import get_display_lut
 from negpy.infrastructure.display.color_spaces import WORKING_COLOR_SPACE
 from negpy.infrastructure.display.icc_lut import DEFAULT_LUT_SIZE
 from negpy.kernel.system.logging import get_logger
+from negpy.services.view.stand_in import StandIn
 
 logger = get_logger(__name__)
 
@@ -38,7 +39,11 @@ class GPUCanvasWidget(QWidget):
         self.render_pipeline: Optional[Any] = None
         self.current_texture_view: Optional[Any] = None
         self.uniform_buffer: Optional[Any] = None
+        # The size fitted to the window: the texture's, or that of the render it stands in for.
         self.image_size: Tuple[int, int] = (1, 1)
+        # The part of the fitted picture the texture holds: left, top, right, bottom.
+        self._covers: Tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0)
+        self._texture_width = 1
         self.format: str = ""
 
         # Working-space to display-profile LUT (3D texture plus linear sampler). Re-uploaded when
@@ -96,8 +101,8 @@ class GPUCanvasWidget(QWidget):
         self.format = self.context.get_preferred_format(adapter).replace("-srgb", "")
         self._configure_context()
 
-        # Uniform buffer: 3 * vec4<f32>
-        self.uniform_buffer = self.device.create_buffer(size=48, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST)
+        # Uniform buffer: 4 * vec4<f32>
+        self.uniform_buffer = self.device.create_buffer(size=64, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST)
         self._upload_display_lut()
         self._create_render_pipeline(self.format)
 
@@ -205,9 +210,10 @@ class GPUCanvasWidget(QWidget):
         self.pan_y = py
         self.canvas.request_draw(self._draw_frame)
 
-    def update_texture(self, tex_wrapper: Any) -> None:
+    def update_texture(self, tex_wrapper: Any, stand_in: Optional[StandIn] = None) -> None:
         self.current_texture_view = tex_wrapper.view
-        self.image_size = (tex_wrapper.width, tex_wrapper.height)
+        self._texture_width = tex_wrapper.width
+        self.image_size, self._covers = stand_in or ((tex_wrapper.width, tex_wrapper.height), (0.0, 0.0, 1.0, 1.0))
         self.canvas.request_draw(self._draw_frame)
 
     def set_background_color(self, r: float, g: float, b: float) -> None:
@@ -268,7 +274,8 @@ class GPUCanvasWidget(QWidget):
         struct RenderUniforms {
             rect: vec4<f32>,
             transform: vec4<f32>, // x: zoom, y: pan_x, z: pan_y, w: LUT grid size
-            filt: vec4<f32>       // x: image pixels per screen pixel
+            filt: vec4<f32>,      // x: screen pixels per texture pixel
+            uvs: vec4<f32>        // xy: texture coordinate at the top left of rect, zw: its extent over rect
         };
         @group(0) @binding(1) var<uniform> params: RenderUniforms;
 
@@ -303,7 +310,7 @@ class GPUCanvasWidget(QWidget):
 
             var out: VertexOutput;
             out.pos = vec4<f32>(final_pos, 0.0, 1.0);
-            out.uv = uvs[in_vertex_index];
+            out.uv = uvs[in_vertex_index] * params.uvs.zw + params.uvs.xy;
             return out;
         }
 
@@ -406,7 +413,7 @@ class GPUCanvasWidget(QWidget):
                     "visibility": wgpu.ShaderStage.VERTEX | wgpu.ShaderStage.FRAGMENT,
                     "buffer": {
                         "type": wgpu.BufferBindingType.uniform,
-                        "min_binding_size": 48,
+                        "min_binding_size": 64,
                     },
                 },
                 {
@@ -475,12 +482,13 @@ class GPUCanvasWidget(QWidget):
 
             nx = (ww - nw) / 2.0
             ny = (wh - nh) / 2.0
+            left, top, right, bottom = self._covers
 
             self.device.queue.write_buffer(
                 self.uniform_buffer,
                 0,
                 struct.pack(
-                    "ffffffffffff",
+                    "16f",
                     (nx / ww) * 2.0 - 1.0,
                     1.0 - (ny / wh) * 2.0,
                     (nw / ww) * 2.0,
@@ -489,11 +497,16 @@ class GPUCanvasWidget(QWidget):
                     self.pan_x,
                     self.pan_y,
                     float(self._lut_n),
-                    # Screen pixels per image pixel: r fits the image, zoom scales it.
-                    r * self.zoom,
+                    # r fits the image, zoom scales it.
+                    r * self.zoom * (iw * (right - left) / self._texture_width),
                     0.0,
                     0.0,
                     0.0,
+                    # Past the texture's edge the shader repeats its last pixel.
+                    -left / (right - left),
+                    -top / (bottom - top),
+                    1.0 / (right - left),
+                    1.0 / (bottom - top),
                 ),
             )
 
@@ -507,7 +520,7 @@ class GPUCanvasWidget(QWidget):
                             "resource": {
                                 "buffer": self.uniform_buffer,
                                 "offset": 0,
-                                "size": 48,
+                                "size": 64,
                             },
                         },
                         {"binding": 2, "resource": self.lut_view},

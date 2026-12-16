@@ -21,6 +21,7 @@ from negpy.desktop.view.shortcut_registry import label_with_shortcut
 from negpy.desktop.view.styles.theme import THEME
 from negpy.kernel.system.config import APP_CONFIG
 from negpy.kernel.system.logging import get_logger
+from negpy.services.view.stand_in import StandIn
 
 if TYPE_CHECKING:
     from negpy.desktop.controller import AppController
@@ -722,18 +723,20 @@ class ImageCanvas(QWidget):
         content_rect: Optional[Tuple[int, int, int, int]] = None,
         monitor_icc_bytes: Optional[bytes] = None,
         proof: Optional[tuple] = None,
+        stand_in: Optional[StandIn] = None,
     ) -> None:
         """
         Switches between CPU and GPU rendering paths.
 
         ``monitor_icc_bytes`` and ``proof`` describe the working→display transform for
         this buffer; both paths apply the identical LUT, the GPU one in its shader.
+        ``stand_in`` puts a small render where the full one goes.
         """
         self._last_buffer = buffer
         if self.state.gpu_enabled and not self.state.gpu_viewport_failed and isinstance(buffer, GPUTexture):
             self.gpu_widget.show()
             self.gpu_widget.set_display_transform(color_space, monitor_icc_bytes, proof)
-            self.gpu_widget.update_texture(buffer)
+            self.gpu_widget.update_texture(buffer, stand_in)
             self.overlay.update_buffer(
                 None,
                 color_space,
@@ -742,6 +745,7 @@ class ImageCanvas(QWidget):
                 monitor_icc_bytes=monitor_icc_bytes,
                 proof=proof,
                 gpu_texture=buffer,
+                stand_in=stand_in,
             )
             self.overlay.show()
             self.overlay.raise_()
@@ -756,7 +760,9 @@ class ImageCanvas(QWidget):
                 except Exception:
                     logger.exception("Failed to read back GPU preview for canvas display")
                     return
-            self.overlay.update_buffer(buffer, color_space, content_rect, monitor_icc_bytes=monitor_icc_bytes, proof=proof)
+            self.overlay.update_buffer(
+                buffer, color_space, content_rect, monitor_icc_bytes=monitor_icc_bytes, proof=proof, stand_in=stand_in
+            )
             self.overlay.show()
             self.overlay.raise_()
         self._raise_floating_widgets()

@@ -79,6 +79,7 @@ from negpy.features.retouch.models import HEAL_SIZE_REF
 from negpy.features.retouch.logic import trace_scratch
 from negpy.services.view.coordinate_mapping import CoordinateMapping
 from negpy.services.view.printing_notes import mask_notes, recipe_lines
+from negpy.services.view.stand_in import StandIn
 
 logger = logging.getLogger(__name__)
 
@@ -444,6 +445,7 @@ class CanvasOverlay(QWidget):
         self._qimage: Optional[QImage] = None
         self._current_size: Optional[Tuple[int, int]] = None
         self._content_rect: Optional[Tuple[int, int, int, int]] = None
+        self._stand_in: Optional[StandIn] = None
 
         # Crop tool interaction state: corner or single-edge resize, interior move,
         # edge-midpoint rotate, or fresh draw (outside the existing rect).
@@ -829,8 +831,10 @@ class CanvasOverlay(QWidget):
         monitor_icc_bytes: Optional[bytes] = None,
         proof: Optional[tuple] = None,
         gpu_texture: Optional[Any] = None,
+        stand_in: Optional[StandIn] = None,
     ) -> None:
         self._content_rect = content_rect
+        self._stand_in = stand_in
         self._display_buffer = buffer if isinstance(buffer, np.ndarray) else None
         self._gpu_texture = gpu_texture
         self._host_qimage_cache = None
@@ -906,7 +910,9 @@ class CanvasOverlay(QWidget):
     def _recalc_view_rect(self) -> None:
         old_rect = self._view_rect
         size = None
-        if self._qimage:
+        if self._stand_in:
+            size = QSize(*self._stand_in.size)
+        elif self._qimage:
             size = self._qimage.size()
         elif self._current_size:
             size = QSize(self._current_size[0], self._current_size[1])
@@ -931,6 +937,25 @@ class CanvasOverlay(QWidget):
 
         self._view_rect = QRectF(center_x - (final_w / 2), center_y - (final_h / 2), final_w, final_h)
         self._remap_inflight_points(old_rect)
+
+    def _stand_in_rects(self) -> Tuple[QRectF, QRectF]:
+        """The part of the view the stand-in's pixels belong in, and that part of its image."""
+        left, top, right, bottom = self._stand_in.covers
+        view = self._view_rect
+        whole = QRectF(
+            view.x() + left * view.width(),
+            view.y() + top * view.height(),
+            (right - left) * view.width(),
+            (bottom - top) * view.height(),
+        )
+        # Whole pixels only: the soft outline of the view is already drawn.
+        inside = QRectF(
+            QPointF(math.ceil(view.left()), math.ceil(view.top())), QPointF(math.floor(view.right()), math.floor(view.bottom()))
+        )
+        target = whole.intersected(inside)
+        sx, sy = self._qimage.width() / whole.width(), self._qimage.height() / whole.height()
+        source = QRectF((target.x() - whole.x()) * sx, (target.y() - whole.y()) * sy, target.width() * sx, target.height() * sy)
+        return target, source
 
     def _remap_inflight_points(self, old: QRectF) -> None:
         """Repin in-progress screen points to the image when the view rect changes
@@ -1176,6 +1201,10 @@ class CanvasOverlay(QWidget):
         if not self._view_rect.isEmpty():
             if self._qimage:
                 painter.drawImage(self._view_rect, self._qimage)
+                if self._stand_in:
+                    # Over the fitted one, which fills the sliver at an edge where this one ends short.
+                    target, source = self._stand_in_rects()
+                    painter.drawImage(target, self._qimage, source)
 
         self._draw_ui(painter)
 

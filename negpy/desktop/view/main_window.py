@@ -925,7 +925,7 @@ class MainWindow(QMainWindow):
         if buffer is None:
             logger.warning("Render completed but 'base_positive' not found in metrics")
             return
-        content_rect = shown("content_rect")
+        content_rect, stand_in = shown("content_rect"), shown("stand_in")
 
         # The export render carries its own mat.
         if isinstance(buffer, np.ndarray) and not self.state.gpu_enabled and not shown("export_view"):
@@ -953,6 +953,7 @@ class MainWindow(QMainWindow):
                         finish=finish_conf,
                     )
                     buffer = np.array(pil_img).astype(np.float32) / 255.0
+                    stand_in = None  # it places the crop alone
                 except Exception as e:
                     logger.error(f"Border preview failure: {e}")
 
@@ -961,7 +962,14 @@ class MainWindow(QMainWindow):
         display_cs, monitor_bytes, proof = self.controller.display_transform_params(
             splash=bool(shown("splash")), proofed=bool(shown("proof", True))
         )
-        self.canvas.update_buffer(buffer, display_cs, content_rect=content_rect, monitor_icc_bytes=monitor_bytes, proof=proof)
+        self.canvas.update_buffer(
+            buffer,
+            display_cs,
+            content_rect=content_rect,
+            monitor_icc_bytes=monitor_bytes,
+            proof=proof,
+            stand_in=stand_in,
+        )
         # An export frame of a new size opens at 100%: Export Size is for judging pixels. An edit
         # that keeps the size keeps the zoom and pan.
         if shown("export_view") and buffer.shape[:2] != self._export_size_shape:

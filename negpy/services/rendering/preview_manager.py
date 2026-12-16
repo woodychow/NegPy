@@ -128,6 +128,12 @@ def _linear_preview_key(
     )
 
 
+def full_preview_shape(dims: Dimensions) -> Dimensions:
+    """(height, width) of the ``full_resolution`` buffer of a ``dims`` frame."""
+    small_dims, _ = _preview_dims(*dims, full_resolution=True)
+    return small_dims[::-1] if small_dims else dims
+
+
 class QuickDecodes(NamedTuple):
     """Half-size decodes of an open raw whose full decode has yet to start, a few milliseconds each."""
 
