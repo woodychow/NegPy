@@ -67,6 +67,17 @@ fn apply_lut_f32<'py>(
     filled(py, img.shape(), |d| display::apply_lut_f32(src, l, d))
 }
 
+/// `to_uint8(apply_lut_f32(img, lut))` in one pass.
+#[pyfunction]
+fn apply_lut_f32_to_u8<'py>(
+    py: Python<'py>,
+    img: PyReadonlyArrayDyn<'py, f32>,
+    lut: PyReadonlyArrayDyn<'py, f32>,
+) -> PyResult<Bound<'py, PyArrayDyn<u8>>> {
+    let (src, l) = (rgb(&img)?, lut3(&lut)?);
+    filled(py, img.shape(), |d| display::apply_lut_f32_to_u8(src, l, d))
+}
+
 /// `_matrix_trc_u8_jit(img, dec_lut, m, enc_lut)`.
 #[pyfunction]
 fn matrix_trc_u8<'py>(
@@ -136,5 +147,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(matrix_trc_u16, m)?)?;
     m.add_function(wrap_pyfunction!(apply_lut_u16, m)?)?;
     m.add_function(wrap_pyfunction!(apply_lut_f32, m)?)?;
+    m.add_function(wrap_pyfunction!(apply_lut_f32_to_u8, m)?)?;
     m.add_function(wrap_pyfunction!(matrix_trc_u8, m)?)
 }

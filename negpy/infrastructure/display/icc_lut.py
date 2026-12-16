@@ -60,6 +60,13 @@ def apply_lut_f32(img: np.ndarray, lut: np.ndarray) -> np.ndarray:
     return negpy_core.apply_lut_f32(img_c, lut_c)
 
 
+def apply_lut_f32_to_u8(img: np.ndarray, lut: np.ndarray) -> np.ndarray:
+    """`float_to_uint8(apply_lut_f32(img, lut))` in one pass."""
+    img_c = np.ascontiguousarray(img, dtype=np.float32)
+    lut_c = np.ascontiguousarray(lut, dtype=np.float32)
+    return negpy_core.apply_lut_f32_to_u8(img_c, lut_c)
+
+
 def apply_icc_u16_rgb(
     img_u16: np.ndarray,
     p_src: Any,

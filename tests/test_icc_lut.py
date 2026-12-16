@@ -1,8 +1,10 @@
 import numpy as np
+import pytest
 from PIL import Image, ImageCms
 from negpy.infrastructure.display.icc_lut import (
     apply_icc_u16_rgb,
     apply_lut_f32,
+    apply_lut_f32_to_u8,
     apply_lut_u16,
     build_3d_lut,
 )
@@ -176,3 +178,51 @@ def test_apply_icc_u16_rgb_matches_pil_8bit_reference() -> None:
     out_u8 = (out_u16.astype(np.uint32) * 255 // 65535).astype(np.uint8)
     # Identity transform: should match within 1 code value after round-trip.
     assert np.max(np.abs(out_u8.astype(np.int32) - ref_u8.astype(np.int32))) <= 1
+
+
+def _reference_blend(pos: np.ndarray, lut: np.ndarray) -> np.ndarray:
+    """The trilinear blend of scaled float32 coordinates in NumPy, without fused steps."""
+    n = lut.shape[0]
+    cell = np.minimum(pos.astype(np.int64), n - 2)
+    d = pos.astype(np.float64) - cell
+    out = np.zeros((*pos.shape[:-1], 3))
+    for corner in np.ndindex(2, 2, 2):
+        weight = np.prod(np.where(corner, d, 1.0 - d), axis=-1)
+        out += weight[..., None] * lut[tuple(np.moveaxis(cell + corner, -1, 0))]
+    return out
+
+
+@pytest.mark.parametrize("n", [2, 3, 33, 65])
+def test_the_lut_blend_matches_a_reference(n: int) -> None:
+    """Every cell, its corners and the last entry included, for each output type."""
+    rng = np.random.default_rng(n)
+    lut = rng.random((n, n, n, 3), dtype=np.float32)
+    codes = rng.integers(0, 65536, (61, 300, 3), dtype=np.uint16)
+    codes[0, :4] = [[65535] * 3, [0] * 3, [65535, 0, 65535], [0, 65535, 0]]
+    img = codes.astype(np.float32) / np.float32(65535)
+    want = _reference_blend(img * np.float32(n - 1), lut)
+    np.testing.assert_allclose(apply_lut_f32(img, lut), want, rtol=0, atol=1e-7)
+    want = _reference_blend(codes.astype(np.float32) * (np.float32(n - 1) / np.float32(65535)), lut)
+    np.testing.assert_allclose(apply_lut_u16(codes, lut), want * 65535, rtol=0, atol=0.5001)
+
+
+def test_the_one_pass_conversion_equals_the_two_steps() -> None:
+    """Over more pixels than one block, with out-of-range and non-finite values."""
+    from negpy.kernel.image.logic import float_to_uint8
+
+    rng = np.random.default_rng(5)
+    img = rng.uniform(-0.2, 1.2, (83, 151, 3)).astype(np.float32)
+    img[0, :6] = [[np.nan] * 3, [np.inf] * 3, [-np.inf] * 3, [0.5, np.nan, 0.5], [1.0] * 3, [0.0] * 3]
+    for n in (2, 33):
+        lut = rng.random((n, n, n, 3), dtype=np.float32)
+        np.testing.assert_array_equal(apply_lut_f32_to_u8(img, lut), float_to_uint8(apply_lut_f32(img, lut)))
+
+
+@pytest.mark.parametrize("shape", [(5, 7, 3), (5, 7), (5, 7, 1)])
+def test_display_u8_equals_the_transform_then_quantized(shape: tuple) -> None:
+    from negpy.infrastructure.display.color_mgmt import apply_display_transform, display_u8
+    from negpy.kernel.image.logic import float_to_uint8
+
+    img = np.random.default_rng(8).random(shape, dtype=np.float32)
+    for space in ("Adobe RGB", "sRGB"):
+        np.testing.assert_array_equal(display_u8(img, space), float_to_uint8(apply_display_transform(img, space)))

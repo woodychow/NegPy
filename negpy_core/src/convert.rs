@@ -16,7 +16,7 @@ const BLOCK: usize = 1 << 14;
     "x86_64+avx2+fma",
     "aarch64+neon"
 ))]
-fn quantize_block<T: Level>(src: &[f32], dst: &mut [T]) {
+pub(crate) fn quantize_block<T: Level>(src: &[f32], dst: &mut [T]) {
     for (d, &v) in dst.iter_mut().zip(src) {
         // max and min drop NaN, so NaN becomes 0.
         *d = T::truncate((v as f64 * T::SCALE + 0.5).max(0.0).min(T::SCALE));

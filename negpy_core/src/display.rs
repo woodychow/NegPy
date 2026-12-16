@@ -29,37 +29,37 @@ fn cell(pos: [f32; 3], n: usize) -> ((usize, usize, usize), (f64, f64, f64)) {
     ((idx[0], idx[1], idx[2]), (frac[0], frac[1], frac[2]))
 }
 
-/// Pixels per pass: the cell lookup and each channel's blend run as flat loops over a run, so
-/// the corner reads vectorize as gathers.
+/// Four channels, so that they blend as one or two vectors; the LUT fills three.
+#[inline(always)]
+fn lerp4(x: [f64; 4], y: [f64; 4], d: f64) -> [f64; 4] {
+    std::array::from_fn(|c| lerp(x[c], y[c], d))
+}
+
+/// Pixels per pass: the cells of a run are found first, in a flat loop that vectorizes.
 const RUN: usize = 256;
 
-/// The LUT blend of a run of scaled coordinates (0 to n - 1), per channel.
+/// The LUT blend of a run of scaled coordinates (0 to n - 1): R, G, B and a spare.
 #[inline(always)]
-fn blend_run(lut: &Lut3, pos: &[[f32; 3]], out: &mut [[f64; RUN]; 3]) {
+fn blend_run(lut: &Lut3, pos: &[[f32; 3]], out: &mut [[f64; 4]; RUN]) {
     let n = lut.n;
-    let len = pos.len();
     let mut base = [0usize; RUN];
-    let mut frac = [[0f64; RUN]; 3];
-    for (i, p) in pos.iter().enumerate() {
+    let mut frac = [[0f64; 3]; RUN];
+    for ((base, frac), p) in base.iter_mut().zip(&mut frac).zip(pos) {
         let ((r0, g0, b0), (dr, dg, db)) = cell(*p, n);
-        base[i] = (r0 * n + g0) * n + b0;
-        frac[0][i] = dr;
-        frac[1][i] = dg;
-        frac[2][i] = db;
+        *base = (r0 * n + g0) * n + b0;
+        *frac = [dr, dg, db];
     }
-    let t = lut.table;
-    let last = t.len() - 1;
-    let (sg, sr) = (n, n * n);
-    for (c, o) in out.iter_mut().enumerate() {
-        for i in 0..len {
-            let at = |off: usize| t[((base[i] + off) * 3 + c).min(last)] as f64;
-            let (dr, dg, db) = (frac[0][i], frac[1][i], frac[2][i]);
-            let c00 = lerp(at(0), at(1), db);
-            let c01 = lerp(at(sg), at(sg + 1), db);
-            let c10 = lerp(at(sr), at(sr + 1), db);
-            let c11 = lerp(at(sr + sg), at(sr + sg + 1), db);
-            o[i] = lerp(lerp(c00, c01, dg), lerp(c10, c11, dg), dr);
-        }
+    let (sg, sr) = (3 * n, 3 * n * n);
+    for ((o, base), [dr, dg, db]) in out[..pos.len()].iter_mut().zip(base).zip(frac) {
+        let corners = &lut.table[3 * base..][..sr + sg + 6];
+        // The entry at `i` and its neighbour in blue.
+        let along_b = |i: usize| {
+            let e: [f64; 6] = std::array::from_fn(|c| corners[i..i + 6][c] as f64);
+            lerp4([e[0], e[1], e[2], 0.0], [e[3], e[4], e[5], 0.0], db)
+        };
+        let lo = lerp4(along_b(0), along_b(sg), dg);
+        let hi = lerp4(along_b(sr), along_b(sr + sg), dg);
+        *o = lerp4(lo, hi, dr);
     }
 }
 
@@ -78,7 +78,7 @@ pub fn apply_lut_u16(img: &[u16], lut: Lut3, out: &mut [u16]) {
 fn lut_u16_block(img: &[u16], out: &mut [u16], lut: Lut3) {
     let scale = (lut.n - 1) as f32 / 65535.0;
     let mut pos = [[0f32; 3]; RUN];
-    let mut v = [[0f64; RUN]; 3];
+    let mut v = [[0f64; 4]; RUN];
     for (o, p) in out.chunks_mut(3 * RUN).zip(img.chunks(3 * RUN)) {
         let (o, p) = (o.as_chunks_mut::<3>().0, p.as_chunks::<3>().0);
         let pos = &mut pos[..p.len()];
@@ -86,10 +86,10 @@ fn lut_u16_block(img: &[u16], out: &mut [u16], lut: Lut3) {
             *q = p.map(|x| x as f32 * scale);
         }
         blend_run(&lut, pos, &mut v);
-        for (c, v) in v.iter().enumerate() {
-            for (o, &x) in o.iter_mut().zip(v) {
-                o[c] = crate::convert::trunc_bits((x * 65535.0 + 0.5).clamp(0.0, 65535.0)) as u16;
-            }
+        for (o, v) in o.iter_mut().zip(&v) {
+            *o = std::array::from_fn(|c| {
+                crate::convert::trunc_bits((v[c] * 65535.0 + 0.5).clamp(0.0, 65535.0)) as u16
+            });
         }
     }
 }
@@ -109,7 +109,7 @@ pub fn apply_lut_f32(img: &[f32], lut: Lut3, out: &mut [f32]) {
 fn lut_f32_block(img: &[f32], out: &mut [f32], lut: Lut3) {
     let scale = (lut.n - 1) as f32;
     let mut pos = [[0f32; 3]; RUN];
-    let mut v = [[0f64; RUN]; 3];
+    let mut v = [[0f64; 4]; RUN];
     for (o, p) in out.chunks_mut(3 * RUN).zip(img.chunks(3 * RUN)) {
         let (o, p) = (o.as_chunks_mut::<3>().0, p.as_chunks::<3>().0);
         let pos = &mut pos[..p.len()];
@@ -117,12 +117,25 @@ fn lut_f32_block(img: &[f32], out: &mut [f32], lut: Lut3) {
             *q = p.map(|x| x.clamp(0.0, 1.0) * scale);
         }
         blend_run(&lut, pos, &mut v);
-        for (c, v) in v.iter().enumerate() {
-            for (o, &x) in o.iter_mut().zip(v) {
-                o[c] = x as f32;
-            }
+        for (o, v) in o.iter_mut().zip(&v) {
+            *o = std::array::from_fn(|c| v[c] as f32);
         }
     }
+}
+
+/// `apply_lut_f32` and `convert::to_uint` to 8 bits, a block at a time: no float image between them.
+pub fn apply_lut_f32_to_u8(img: &[f32], lut: Lut3, out: &mut [u8]) {
+    const BLOCK: usize = 3 * 4096;
+    out.par_chunks_mut(BLOCK)
+        .zip(img.par_chunks(BLOCK))
+        .for_each_init(
+            || vec![0f32; BLOCK],
+            |mapped, (o, i)| {
+                let mapped = &mut mapped[..i.len()];
+                lut_f32_block(i, mapped, lut);
+                crate::convert::quantize_block(mapped, o);
+            },
+        );
 }
 
 /// `_matrix_trc_u8_jit`: TRC decode through `dec` (3 x 256), the 3x3 `m` with a gamut clip,

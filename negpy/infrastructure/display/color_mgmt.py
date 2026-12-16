@@ -6,6 +6,7 @@ from typing import Any, Optional, Tuple
 
 import numpy as np
 from PIL import ImageCms
+from negpy.kernel.image.logic import float_to_uint8
 from negpy.kernel.system.config import APP_CONFIG
 from negpy.kernel.system.i18n import tr
 from negpy.kernel.system.paths import get_resource_path
@@ -139,6 +140,22 @@ def apply_display_transform(
     from negpy.infrastructure.display.icc_lut import apply_lut_f32
 
     return apply_lut_f32(buffer, lut)
+
+
+def display_u8(
+    buffer: np.ndarray,
+    working_color_space: str,
+    dst_bytes: Optional[bytes] = None,
+    proof: Optional[Tuple[Optional[str], Optional[str]]] = None,
+) -> np.ndarray:
+    """`apply_display_transform` of a float32 buffer, quantized to uint8."""
+    if buffer.dtype == np.float32 and buffer.ndim == 3 and buffer.shape[2] == 3:
+        lut = get_display_lut(working_color_space, dst_bytes, proof)
+        if lut is not None:
+            from negpy.infrastructure.display.icc_lut import apply_lut_f32_to_u8
+
+            return apply_lut_f32_to_u8(buffer, lut)
+    return float_to_uint8(buffer)
 
 
 class ColorService:

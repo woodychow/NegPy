@@ -2,9 +2,8 @@ from typing import Optional
 
 import numpy as np
 from PyQt6.QtGui import QImage
-from negpy.infrastructure.display.color_mgmt import apply_display_transform
+from negpy.infrastructure.display.color_mgmt import display_u8
 from negpy.infrastructure.display.color_spaces import WORKING_COLOR_SPACE
-from negpy.kernel.image.logic import float_to_uint8
 
 
 class ImageConverter:
@@ -30,8 +29,7 @@ class ImageConverter:
         """
         # 1. Color-manage working space → display profile, then quantize to uint8
         if buffer.dtype == np.float32:
-            buffer = apply_display_transform(buffer, color_space, monitor_icc_bytes, proof)
-            u8_buffer = float_to_uint8(buffer)
+            u8_buffer = display_u8(buffer, color_space, monitor_icc_bytes, proof)
         else:
             u8_buffer = buffer
 

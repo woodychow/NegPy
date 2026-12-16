@@ -261,15 +261,12 @@ def get_rendered_thumbnail(
     dropping ``proof`` here leaves the filmstrip unproofed beside a proofed canvas.
     """
     try:
-        from negpy.infrastructure.display.color_mgmt import apply_display_transform
-        from negpy.kernel.image.logic import float_to_uint8
+        from negpy.infrastructure.display.color_mgmt import display_u8
 
         ts = APP_CONFIG.thumbnail_size
         if isinstance(buffer, np.ndarray) and buffer.ndim == 3 and buffer.shape[2] == 4:
             buffer = buffer[:, :, :3]
-        if isinstance(buffer, np.ndarray) and buffer.dtype == np.float32:
-            buffer = apply_display_transform(buffer, color_space, monitor_icc_bytes, proof)
-        u8_arr = float_to_uint8(buffer)
+        u8_arr = display_u8(np.asarray(buffer), color_space, monitor_icc_bytes, proof)
         img = Image.fromarray(u8_arr)
 
         square_img: Image.Image = prepare_thumbnail(img, ts)
