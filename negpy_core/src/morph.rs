@@ -366,35 +366,90 @@ fn mask_pass<T: Pixel, const ERODE: bool>(
         });
         return;
     }
-    // Large kernels: each output row recomputes its runs' sliding extremes from the padded
-    // source rows, a log-time window per run and no full-image intermediate.
-    dst.par_chunks_mut(n).enumerate().for_each_init(
-        || (Vec::new(), Vec::new(), Vec::new(), Vec::new(), usize::MAX),
-        |(padded, cur, scratch, slid, padded_row): &mut (Vec<T>, Vec<T>, Vec<T>, Vec<T>, usize),
-         (y, out)| {
-            out.fill(identity);
-            for &(j, start, len) in &runs {
-                let Some(sy) = border_interpolate((y + j) as isize - ay as isize, h, border) else {
-                    // A constant border row holds the identity, which changes nothing.
-                    continue;
-                };
-                if *padded_row != sy {
-                    padded.clear();
-                    padded.resize(pw, identity);
-                    pad_row(&src[sy * n..(sy + 1) * n], padded);
-                    *padded_row = sy;
+    // Large kernels: the extreme over a run is that of its first and last 2^k pixels. A band keeps
+    // each source row's extremes over 1, 2, 4, ... pixels for the `kh` output rows that read them.
+    let level = |len: usize| len.ilog2() as usize;
+    let levels = runs.iter().map(|r| level(r.2)).max().unwrap_or(0) + 1;
+    let band = h.div_ceil(4 * rayon::current_num_threads()).max(2 * kh);
+    dst.par_chunks_mut(band * n)
+        .enumerate()
+        .for_each(|(b, out)| {
+            // `rings[slot]` holds source row `held[slot]`, its levels one after the other.
+            let mut rings = vec![vec![identity; pw * levels]; kh];
+            let mut held = vec![usize::MAX; kh];
+            for (i, out) in out.chunks_exact_mut(n).enumerate() {
+                let y = b * band + i;
+                // At most `kh` rows in a row of the image, so each has a slot to itself.
+                let rows: Vec<Option<usize>> = (0..kh)
+                    .map(|j| border_interpolate((y + j) as isize - ay as isize, h, border))
+                    .collect();
+                for &sy in rows.iter().flatten() {
+                    let slot = sy % kh;
+                    if held[slot] != sy {
+                        held[slot] = sy;
+                        let ring = &mut rings[slot][..];
+                        pad_row(&src[sy * n..][..n], &mut ring[..pw]);
+                        for k in 1..levels {
+                            let (from, to) = ring[(k - 1) * pw..].split_at_mut(pw);
+                            let step = (1 << (k - 1)) * cn;
+                            pairs_into::<T, ERODE>(from, step, &mut to[..pw - step]);
+                        }
+                    }
                 }
-                cur.clear();
-                cur.extend_from_slice(&padded[start * cn..start * cn + n + (len - 1) * cn]);
-                slid.clear();
-                slid.resize(n, identity);
-                window::<T, ERODE>(cur, scratch, slid, len, cn);
-                for (o, &v) in out.iter_mut().zip(slid.iter()) {
-                    *o = pick::<T, ERODE>(*o, v);
-                }
+                // A constant border row holds the identity, which changes nothing.
+                let pairs: Vec<(&[T], &[T])> = runs
+                    .iter()
+                    .filter_map(|&(j, start, len)| {
+                        let k = level(len);
+                        let row = &rings[rows[j]? % kh][k * pw..][..pw];
+                        let last = start + len - (1 << k);
+                        Some((&row[start * cn..][..n], &row[last * cn..][..n]))
+                    })
+                    .collect();
+                out.fill(identity);
+                pair_taps_into::<T, ERODE>(out, &pairs);
             }
-        },
-    );
+        });
+}
+
+/// `taps_into` where each line is the extreme of two.
+#[multiversion(targets(
+    "x86_64+avx512f+avx512bw+avx512vl+avx512dq",
+    "x86_64+avx2+fma",
+    "aarch64+neon"
+))]
+fn pair_taps_into<T: Pixel, const ERODE: bool>(out: &mut [T], pairs: &[(&[T], &[T])]) {
+    const CHUNK: usize = 64;
+    let (chunks, tail) = out.as_chunks_mut::<CHUNK>();
+    let done = chunks.len() * CHUNK;
+    for (c, out) in chunks.iter_mut().enumerate() {
+        let x = c * CHUNK;
+        let mut acc = *out;
+        for (a, b) in pairs {
+            let (a, b) = (&a[x..x + CHUNK], &b[x..x + CHUNK]);
+            for i in 0..CHUNK {
+                acc[i] = pick::<T, ERODE>(acc[i], pick::<T, ERODE>(a[i], b[i]));
+            }
+        }
+        *out = acc;
+    }
+    for (a, b) in pairs {
+        for ((o, &a), &b) in tail.iter_mut().zip(&a[done..]).zip(&b[done..]) {
+            *o = pick::<T, ERODE>(*o, pick::<T, ERODE>(a, b));
+        }
+    }
+}
+
+/// `out[i]` = the extreme of `src[i]` and `src[i + step]`.
+#[multiversion(targets(
+    "x86_64+avx512f+avx512bw+avx512vl+avx512dq",
+    "x86_64+avx2+fma",
+    "aarch64+neon"
+))]
+fn pairs_into<T: Pixel, const ERODE: bool>(src: &[T], step: usize, out: &mut [T]) {
+    for ((o, &a), &b) in out.iter_mut().zip(src).zip(&src[step..]) {
+        *o = pick::<T, ERODE>(a, b);
+    }
 }
 
 /// A structuring element: `h` rows of `w` cells, nonzero = in.
@@ -476,6 +531,49 @@ pub fn ellipse_kernel(w: usize, h: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Kernels past the small-kernel path, against the definition, pixel by pixel.
+    #[test]
+    fn large_kernels_take_the_extreme_of_their_cells() {
+        let mut seed = 11u64;
+        let mut next = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for (h, w, cn, kw, kh) in [
+            (70, 90, 1, 31, 31),
+            (40, 23, 3, 13, 21),
+            (9, 140, 1, 63, 25),
+        ] {
+            let src: Vec<f32> = (0..h * w * cn).map(|_| next(1000) as f32).collect();
+            let disk = ellipse_kernel(kw, kh);
+            let holes: Vec<u8> = (0..kw * kh).map(|_| (next(3) > 0) as u8).collect();
+            for mask in [&disk, &holes] {
+                for op in [Op::Erode, Op::Dilate] {
+                    let mut got = vec![0f32; src.len()];
+                    let kernel = Kernel { mask, w: kw, h: kh };
+                    let dims = (h, w, cn);
+                    morphology_mask(&src, &mut got, dims, op, kernel, 1, Border::Constant).unwrap();
+                    for (i, &got) in got.iter().enumerate() {
+                        let (y, x, c) = (i / (w * cn), i / cn % w, i % cn);
+                        let cells = (0..kw * kh).filter(|&m| mask[m] != 0).filter_map(|m| {
+                            let sy = (y + m / kw).checked_sub(kh / 2).filter(|&v| v < h)?;
+                            let sx = (x + m % kw).checked_sub(kw / 2).filter(|&v| v < w)?;
+                            Some(src[(sy * w + sx) * cn + c])
+                        });
+                        let want = if op == Op::Erode {
+                            cells.fold(f32::INFINITY, f32::min)
+                        } else {
+                            cells.fold(f32::NEG_INFINITY, f32::max)
+                        };
+                        assert_eq!(got, want, "{op:?} {kw}x{kh} at {y}, {x}, {c}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn erode_takes_the_window_minimum() {

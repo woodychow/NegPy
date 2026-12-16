@@ -934,18 +934,29 @@ pub fn dust_stats(dens: &[f32], (h, w): (usize, usize), c: &DustStats) -> Option
         let v = if v.is_nan() || v > 0.0 { v } else { 0.0 };
         *p = if v.is_nan() || v < 1.0 { v } else { 1.0 };
     });
-    let mut med = vec![0u8; n];
-    crate::median::median_blur_u8(&to_u8(&proxy, 1.0), &mut med, h, w, c.v_win)?;
-    let mut background = vec![0f32; n];
-    crate::morph::morphology_mask(
-        &proxy,
-        &mut background,
-        (h, w, 1),
-        crate::morph::Op::Open,
-        crate::morph::Kernel { ..c.disk },
-        1,
-        Border::Constant,
-    )?;
+    // These three read the proxy alone, so they run together.
+    let (mut med, mut background) = (vec![0u8; n], vec![0f32; n]);
+    let (mut mean, mut texture) = (vec![0f32; n], vec![0f32; n]);
+    let (median, (open, spread)) = rayon::join(
+        || crate::median::median_blur_u8(&to_u8(&proxy, 1.0), &mut med, h, w, c.v_win),
+        || {
+            rayon::join(
+                || {
+                    crate::morph::morphology_mask(
+                        &proxy,
+                        &mut background,
+                        (h, w, 1),
+                        crate::morph::Op::Open,
+                        crate::morph::Kernel { ..c.disk },
+                        1,
+                        Border::Constant,
+                    )
+                },
+                || box_mean_std(&proxy, (h, w), c.w_win, &mut mean, &mut texture),
+            )
+        },
+    );
+    median.and(open).and(spread)?;
     background
         .par_chunks_mut(BLOCK)
         .zip(med.par_chunks(BLOCK))
@@ -961,7 +972,7 @@ pub fn dust_stats(dens: &[f32], (h, w): (usize, usize), c: &DustStats) -> Option
                 };
             }
         });
-    let mut diff = vec![0f32; n];
+    let mut diff = mean; // its values are not needed, its memory is
     diff.par_chunks_mut(BLOCK)
         .zip(proxy.par_chunks(BLOCK).zip(background.par_chunks(BLOCK)))
         .for_each(|(d, (p, b))| {
@@ -997,8 +1008,6 @@ pub fn dust_stats(dens: &[f32], (h, w): (usize, usize), c: &DustStats) -> Option
                 *z /= sigma;
             }
         });
-    let (mut mean, mut texture) = (vec![0f32; n], vec![0f32; n]);
-    box_mean_std(&proxy, (h, w), c.w_win, &mut mean, &mut texture)?;
     Some([proxy, background, z, texture])
 }
 
@@ -1058,17 +1067,22 @@ pub fn split_hairs(
         })
         .collect();
     let (mut compact, mut hairs) = (vec![0u8; h * w], vec![0u8; h * w]);
-    let mut any_hair = false;
-    for (p, &l) in cc.labels.iter().enumerate() {
-        if l > 0 {
-            if classes[l as usize - 1] {
-                hairs[p] = 1;
-                any_hair = true;
-            } else {
-                compact[p] = 1;
+    compact
+        .par_chunks_mut(BLOCK)
+        .zip(hairs.par_chunks_mut(BLOCK).zip(cc.labels.par_chunks(BLOCK)))
+        .for_each(|(compact, (hairs, labels))| {
+            for ((c, hr), &l) in compact.iter_mut().zip(hairs).zip(labels) {
+                if l > 0 {
+                    if classes[l as usize - 1] {
+                        *hr = 1;
+                    } else {
+                        *c = 1;
+                    }
+                }
             }
-        }
-    }
+        });
+    // Every class is of a component, which has at least one pixel.
+    let any_hair = classes.iter().any(|&hair| hair);
     (compact, any_hair.then_some(hairs))
 }
 
@@ -1130,10 +1144,9 @@ pub fn detect_luma_score(
     let (hi32, knee, gain) = (c.hi as f32, c.texture_knee, c.texture_gain);
     let mut strong = vec![false; cc.count];
     let mut peak = vec![0f32; cc.count];
-    for p in 0..n {
-        if seeds[p] == 0 {
-            continue;
-        }
+    // In pixel order: NaN makes the peak depend on it.
+    let seeded: Vec<usize> = (0..n).into_par_iter().filter(|&p| seeds[p] != 0).collect();
+    for p in seeded {
         let l = lab[p] as usize;
         let t = texture[p] - knee;
         let bar = hi32 * (1.0 + gain * if t.is_nan() || t > 0.0 { t } else { 0.0 });

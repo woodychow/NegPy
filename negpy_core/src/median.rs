@@ -124,32 +124,48 @@ fn small_row(rows: &[u8], pw: usize, k: usize, out: &mut [u8]) {
 
 /// Columns per stripe: a stripe's column histograms stay in cache.
 const STRIPE: usize = 512;
-/// Output rows per task.
-const BAND: usize = 128;
+/// Output rows per task: the fewer, the more often a task fills its first window.
+const BAND: std::ops::RangeInclusive<usize> = 128..=256;
+
+/// A count in a column histogram, at most the window height: u8 up to 255, which keeps a
+/// stripe's histograms in the first-level cache, and u16 past it.
+trait Count: Copy + Default + std::ops::AddAssign + std::ops::SubAssign + From<u8> + Into<u16> {}
+impl Count for u8 {}
+impl Count for u16 {}
 
 /// Perreault and Hebert's constant-time median: column histograms slid down the rows, a 16-bin
 /// coarse window histogram slid along each row, and each 16-bin fine segment brought up to date
-/// only when the search enters it. Counts fit u16 for any window OpenCV allows.
+/// only when the search enters it. Window counts fit u16 for any window OpenCV allows.
 fn histogram(src: &[u8], dst: &mut [u8], h: usize, w: usize, k: usize) {
-    let tasks: Vec<(usize, usize)> = (0..h.div_ceil(BAND))
-        .flat_map(|b| (0..w.div_ceil(STRIPE)).map(move |s| (b, s)))
-        .collect();
-    let parts: Vec<(usize, usize, Vec<u8>)> = tasks
-        .into_par_iter()
-        .map(|(b, s)| {
-            let (y0, x0) = (b * BAND, s * STRIPE);
-            let (rows, cols) = (BAND.min(h - y0), STRIPE.min(w - x0));
-            let mut out = vec![0u8; rows * cols];
-            histogram_tile(src, (h, w), k, (y0, x0), cols, &mut out);
-            (y0, x0, out)
-        })
-        .collect();
-    for (y0, x0, out) in parts {
-        let cols = STRIPE.min(w - x0);
-        for (dy, row) in out.chunks_exact(cols).enumerate() {
-            dst[(y0 + dy) * w + x0..][..cols].copy_from_slice(row);
-        }
-    }
+    let tile = if k < 256 {
+        histogram_tile::<u8>
+    } else {
+        histogram_tile::<u16>
+    };
+    let stripes = w.div_ceil(STRIPE);
+    // Two tasks per core, where the image has rows enough.
+    let band = (h * stripes / (2 * rayon::current_num_threads())).clamp(*BAND.start(), *BAND.end());
+    dst.par_chunks_mut(band * w)
+        .enumerate()
+        .for_each(|(b, dst)| {
+            let rows = dst.len() / w;
+            let parts: Vec<(usize, Vec<u8>)> = (0..stripes)
+                .into_par_iter()
+                .map(|s| {
+                    let x0 = s * STRIPE;
+                    let cols = STRIPE.min(w - x0);
+                    let mut out = vec![0u8; rows * cols];
+                    tile(src, (h, w), k, (b * band, x0), cols, &mut out);
+                    (x0, out)
+                })
+                .collect();
+            for (x0, out) in parts {
+                let cols = STRIPE.min(w - x0);
+                for (row, out) in dst.chunks_exact_mut(w).zip(out.chunks_exact(cols)) {
+                    row[x0..x0 + cols].copy_from_slice(out);
+                }
+            }
+        });
 }
 
 #[multiversion(targets(
@@ -157,7 +173,7 @@ fn histogram(src: &[u8], dst: &mut [u8], h: usize, w: usize, k: usize) {
     "x86_64+avx2+fma",
     "aarch64+neon"
 ))]
-fn histogram_tile(
+fn histogram_tile<C: Count>(
     src: &[u8],
     (h, w): (usize, usize),
     k: usize,
@@ -171,8 +187,8 @@ fn histogram_tile(
     // Column histograms for the stripe and r columns either side, replicated at the edges.
     // Fine ones by coarse bin, then column: the window slides along one contiguous run.
     let span = cols + 2 * r;
-    let mut fine = vec![[0u16; 16]; 16 * span];
-    let mut coarse = vec![[0u16; 16]; span];
+    let mut fine = vec![[C::default(); 16]; 16 * span];
+    let mut coarse = vec![[C::default(); 16]; span];
     let mut padded = vec![0u8; span];
     let fill = |y: usize, padded: &mut [u8]| {
         let row = &src[y * w..][..w];
@@ -180,16 +196,16 @@ fn histogram_tile(
             *p = row[(x0 + i).saturating_sub(r).min(w - 1)];
         }
     };
-    let add = |fine: &mut [[u16; 16]], coarse: &mut [[u16; 16]], padded: &[u8], up: bool| {
+    let add = |fine: &mut [[C; 16]], coarse: &mut [[C; 16]], padded: &[u8], up: bool| {
         for (i, (&v, c)) in padded.iter().zip(coarse.iter_mut()).enumerate() {
             let (hi, lo) = ((v >> 4) as usize, (v & 15) as usize);
             let f = &mut fine[hi * span + i][lo];
             if up {
-                *f += 1;
-                c[hi] += 1;
+                *f += C::from(1);
+                c[hi] += C::from(1);
             } else {
-                *f -= 1;
-                c[hi] -= 1;
+                *f -= C::from(1);
+                c[hi] -= C::from(1);
             }
         }
     };
@@ -209,7 +225,7 @@ fn histogram_tile(
         let mut win = [0u16; 16];
         for c in &coarse[..k] {
             for b in 0..16 {
-                win[b] += c[b];
+                win[b] += c[b].into();
             }
         }
         let mut seg = [[0u16; 16]; 16];
@@ -231,14 +247,16 @@ fn histogram_tile(
                 *s = [0; 16];
                 for col in &run[x..x + k] {
                     for i in 0..16 {
-                        s[i] += col[i];
+                        s[i] += col[i].into();
                     }
                 }
             } else {
                 for j in synced[b] + 1..=x {
                     let (gone, new) = (&run[j - 1], &run[j + 2 * r]);
                     for i in 0..16 {
-                        s[i] = s[i].wrapping_add(new[i]).wrapping_sub(gone[i]);
+                        s[i] = s[i]
+                            .wrapping_add(new[i].into())
+                            .wrapping_sub(gone[i].into());
                     }
                 }
             }
@@ -255,9 +273,57 @@ fn histogram_tile(
             if x + 1 < cols {
                 let (gone, new) = (&coarse[x], &coarse[x + k]);
                 for i in 0..16 {
-                    win[i] = win[i].wrapping_add(new[i]).wrapping_sub(gone[i]);
+                    win[i] = win[i]
+                        .wrapping_add(new[i].into())
+                        .wrapping_sub(gone[i].into());
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both count widths (255 is the last window of u8 columns), against a sort.
+    #[test]
+    fn large_windows_take_the_median() {
+        let mut seed = 3u64;
+        let (h, w) = (61, 47);
+        // The flat half fills single bins to the window's height.
+        let src: Vec<u8> = (0..h * w)
+            .map(|i| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                if i % w < w / 2 {
+                    77
+                } else {
+                    (seed >> 40) as u8
+                }
+            })
+            .collect();
+        let at = |y: isize, x: isize| {
+            src[y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize]
+        };
+        for k in [7, 31, 255] {
+            let mut got = vec![0u8; src.len()];
+            median_blur_u8(&src, &mut got, h, w, k).unwrap();
+            let r = k as isize / 2;
+            for i in (0..h * w).step_by(37) {
+                let (y, x) = ((i / w) as isize, (i % w) as isize);
+                let mut win: Vec<u8> = (-r..=r)
+                    .flat_map(|dy| (-r..=r).map(move |dx| (dy, dx)))
+                    .map(|(dy, dx)| at(y + dy, x + dx))
+                    .collect();
+                win.sort_unstable();
+                assert_eq!(got[i], win[k * k / 2], "k {k} at {y}, {x}");
+            }
+            // The other count width gives the same.
+            let mut wide = vec![0u8; src.len()];
+            histogram_tile::<u16>(&src, (h, w), k, (0, 0), w, &mut wide);
+            assert_eq!(got, wide, "k {k}");
         }
     }
 }
