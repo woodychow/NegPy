@@ -123,12 +123,12 @@ pub(super) fn cbrt_table() -> &'static [f32; 0x10000] {
     })
 }
 
-#[cfg(test)]
+// The values were read on AArch64, where LibRaw fuses its multiply-adds.
+#[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;
 
-    /// LibRaw 0.22.1's own values for a Sony ILCE-6400 file (read from its structs on AArch64).
-    #[cfg(target_arch = "aarch64")]
+    /// LibRaw 0.22.1's own values for a Sony ILCE-6400 file, read from its structs.
     #[test]
     fn matches_libraw_values() {
         const RGB_BITS: [[u32; 3]; 3] = [
