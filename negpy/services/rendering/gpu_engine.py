@@ -3,6 +3,7 @@ import math
 import os
 import struct
 import time
+from collections import deque
 from dataclasses import replace
 from typing import Any, Dict, Optional, Tuple
 
@@ -149,6 +150,10 @@ TILE_SIZE = 2048
 # APUs) have ample real VRAM and don't need -- or want -- the export slowed down for it.
 TILE_SIZE_LOW_VRAM = 1024
 TILE_HALO = 32
+# Tiles submitted before the oldest is read back, for TILE_SIZE and for TILE_SIZE_LOW_VRAM. They
+# share the pooled textures; each holds a readback buffer.
+TILES_IN_FLIGHT = 2
+SMALL_TILES_IN_FLIGHT = 4
 # A direct frame keeps an image-size rgba32float texture chain for stage resume.
 # Above this pixel count, tiling bounds the complete working set.
 TILING_THRESHOLD_PX = 12_000_000
@@ -401,7 +406,7 @@ class GPUEngine:
         # Packed byte size per stage. A stage that exceeds the 256B dynamic-offset
         # alignment (exposure) occupies multiple aligned slots.
         self._uniform_sizes = {
-            "geometry": 64,
+            "geometry": 80,
             "normalization": 1264,
             "exposure": 480,
             "transfer": 208,
@@ -454,7 +459,7 @@ class GPUEngine:
 
         # Persistent staging buffers, so no create_buffer() per readback
         self._metrics_staging: Optional[Any] = None
-        # slot -> (prb, height, buffer): the tiled path alternates two slots.
+        # slot -> (prb, height, buffer): the tiled path cycles through the slots.
         self._downsample_staging: Dict[int, Tuple[int, int, Any]] = {}
 
         # (key, grid): a pure function of geometry, reused across settled frames
@@ -585,6 +590,13 @@ class GPUEngine:
         paper_w, paper_h, *_ = self._calculate_layout_dims(settings, w_rot, h_rot, None)
         return max(paper_w, paper_h) > max_tex
 
+    def _drop_sources(self) -> None:
+        """Forget the pooled source textures. Each is freed once the GPU has run the work that reads it."""
+        for key in [k for k in self._tex_cache if k[3] == "source"]:
+            del self._tex_cache[key]
+            self._tex_gen.pop(key, None)
+        self._bind_group_cache.clear()
+
     def _release_texture_pool(self, retain: Optional[GPUTexture] = None) -> None:
         """Destroy pooled textures after their submitted work is complete."""
         for tex in self._tex_cache.values():
@@ -616,6 +628,7 @@ class GPUEngine:
 
         for name, path in self._shaders.items():
             self._pipelines[name] = self._create_pipeline(path)
+        self._pipelines["geometry_tile"] = self._create_pipeline(self._shaders["geometry"], {"PLACED": True})
 
         # Unified Uniform Buffer (UBO)
         self._buffers["unified_u"] = GPUBuffer(
@@ -653,11 +666,13 @@ class GPUEngine:
             len(self._pipelines),
         )
 
-    def _create_pipeline(self, shader_path: str) -> Any:
+    def _create_pipeline(self, shader_path: str, constants: Optional[Dict[str, Any]] = None) -> Any:
         shader_module = ShaderLoader.load(shader_path)
         assert self.gpu.device is not None
         try:
-            return self.gpu.device.create_compute_pipeline(layout="auto", compute={"module": shader_module, "entry_point": "main"})
+            return self.gpu.device.create_compute_pipeline(
+                layout="auto", compute={"module": shader_module, "entry_point": "main", "constants": constants or {}}
+            )
         except Exception:
             logger.exception(f"Failed to compile pipeline: {shader_path}")
             raise
@@ -709,6 +724,9 @@ class GPUEngine:
         source_base_log: Any = NOT_READ,
         sabattier_sigma_override: Optional[float] = None,
         diffusion_override: Optional[Tuple[np.ndarray, Tuple[int, int, int, int]]] = None,
+        # (x, y, width, height): the size the passes of a tile work at, and where `img` lies in it.
+        # None = the size of `img`.
+        tile_padding: Optional[Tuple[int, int, int, int]] = None,
         # Crop tool preview: toning and finish span the whole rotated frame, with no border or
         # carrier; the meter, contrast mask and active_roi stay on the crop, as in the CPU engine.
         full_frame: bool = False,
@@ -749,13 +767,15 @@ class GPUEngine:
             start_stage = self._detect_invalidated_stage(settings, scale_factor, render_size_ref, full_frame)
 
         # ROI calculation
+        tile_place = (0, 0, w, h)
         if tiling_mode and full_dims:
-            w_rot, h_rot = w, h
+            pad_x, pad_y, w_rot, h_rot = tile_padding or (0, 0, w, h)
+            tile_place = (pad_x, pad_y, w, h)
             x1, y1 = 0, 0
-            crop_w, crop_h = w, h
+            crop_w, crop_h = w_rot, h_rot
             actual_full_dims = full_dims
-            orig_shape = (h, w)
-            roi = (0, h, 0, w)
+            orig_shape = (h_rot, w_rot)
+            roi = (0, h_rot, 0, w_rot)
         else:
             rot = settings.geometry.rotation % 4
             w_rot, h_rot = (h, w) if rot in (1, 3) else (w, h)
@@ -1191,6 +1211,7 @@ class GPUEngine:
             render_size_ref,
             scale_factor,
             vignette_full_crop=vignette_full_crop,
+            tile_place=tile_place,
             full_frame=full_frame,
             metered_anchor=metered_anchor,
             textural_range=textural_range,
@@ -1308,7 +1329,7 @@ class GPUEngine:
         if start_stage <= 0:
             self._dispatch_pass(
                 enc,
-                "geometry",
+                "geometry_tile" if tiling_mode else "geometry",
                 [
                     (0, source_tex.view),
                     (1, tex_geom.view),
@@ -1913,6 +1934,7 @@ class GPUEngine:
         render_size_ref: Optional[float],
         scale_factor: float,
         vignette_full_crop: Optional[Tuple[int, int, int, int]] = None,
+        tile_place: Optional[Tuple[int, int, int, int]] = None,
         full_frame: bool = False,
         metered_anchor: Optional[float] = None,
         textural_range: Optional[float] = None,
@@ -1950,6 +1972,7 @@ class GPUEngine:
         g_data += _keystone_inverse_bytes(settings.geometry.converge_v, settings.geometry.converge_h)
         if tiling_mode:
             g_data = b"\x00" * 64
+        g_data += struct.pack("iiii", *(tile_place or (0, 0, 0, 0)))
 
         f, c = bounds.floors, bounds.ceils
         # The shaders read only the B&W value.
@@ -2717,7 +2740,8 @@ class GPUEngine:
             return None
         prb = (tex.width * 16 + 255) & ~255
         cur = self._downsample_staging.get(slot)
-        if cur is None or cur[:2] != (prb, tex.height):
+        # A larger buffer serves as well.
+        if cur is None or cur[0] * cur[1] < prb * tex.height:
             if cur is not None:
                 cur[2].destroy()
             read_buf = device.create_buffer(
@@ -2746,7 +2770,7 @@ class GPUEngine:
         read_buf, prb, w, h = handle
         read_buf.map_sync(wgpu.MapMode.READ)
         try:
-            raw = np.frombuffer(read_buf.read_mapped(copy=False), dtype=np.uint8).reshape((h, prb))
+            raw = np.frombuffer(read_buf.read_mapped(copy=False), dtype=np.uint8, count=h * prb).reshape((h, prb))
             valid = raw[:, : w * 16]
             # The texture is already display-encoded (output_encode pass).
             rgba = valid.view(np.float32).reshape((h, w, 4))
@@ -3163,6 +3187,13 @@ class GPUEngine:
             sabattier_sigma = line_sigma_px(settings.altproc.sabattier_agitation, (h_rot, w_rot))
             if sabattier_sigma > 0.0:
                 halo = max(halo, len(gaussian_kernel_1d(sabattier_sigma)) // 2 + 1)
+        # Padding changes nothing only for stages that stay inside the halo: RL's influence does not
+        # end there, and the automatic mask meters the whole tile.
+        sharpen_spreads = settings.lab.sharpen > 0 and (
+            settings.lab.sharpen_method == SharpenMethod.RL or settings.lab.sharpen_auto_masking
+        )
+        # On small tiles the wide halo of a glow costs more to pad than the shared textures save.
+        paddable = halo <= 512 and not sharpen_spreads and not (transient_tiles and settings.lab.glow_amount > 0.0)
         halo = min(halo, 512)
 
         # Opt-in (AppConfig.low_vram_export_tiling, off by default): a smaller tile
@@ -3173,62 +3204,100 @@ class GPUEngine:
         # overlap for throughput.
         low_vram = transient_tiles
         tile_size = TILE_SIZE_LOW_VRAM if low_vram else TILE_SIZE
+        in_flight = 1 if APP_CONFIG.low_vram_export_tiling else SMALL_TILES_IN_FLIGHT if low_vram else TILES_IN_FLIGHT
 
-        # The queue serializes tile N's staging copy ahead of tile N+1's passes, so
-        # deferring the map_sync by one tile is safe and overlaps the wait.
-        pending: Optional[tuple] = None
-        tile_index = 0
-        pooled_shape: Optional[tuple] = None  # low VRAM: the one tile input shape the pool holds
+        def tile_window(ty: int, tx: int) -> Tuple[int, int, int, int]:
+            """The source rows and columns tile ``(ty, tx)`` reads, halo included."""
+            tw, th = min(tile_size, crop_w - tx), min(tile_size, crop_h - ty)
+            return (
+                max(0, y1 + ty - halo),
+                min(h_rot, y1 + ty + th + halo),
+                max(0, x1 + tx - halo),
+                min(w_rot, x1 + tx + tw + halo),
+            )
+
+        tiles = [(ty, tx) for ty in range(0, crop_h, tile_size) for tx in range(0, crop_w, tile_size)]
+        windows = {tile: tile_window(*tile) for tile in tiles}
+        tallest = max(bottom - top for top, bottom, _, _ in windows.values())
+        widest = max(right - left for _, _, left, right in windows.values())
+
+        def padded(lo: int, hi: int, size: int, limit: int) -> Tuple[int, int]:
+            """``lo:hi`` widened to ``size`` within ``0:limit``, unless it is a sliver."""
+            if not paddable or (hi - lo) * 2 < size:
+                return lo, hi
+            lo = min(lo, limit - size)
+            return lo, lo + size
+
+        # Padded to the size of the largest, so that the tiles share pooled textures.
+        inputs = {
+            tile: (*padded(top, bottom, tallest, h_rot), *padded(left, right, widest, w_rot))
+            for tile, (top, bottom, left, right) in windows.items()
+        }
+
+        def tile_shapes(tile: Tuple[int, int]) -> list:
+            """The size of a tile with its padding, then without."""
+            return [(bottom - top, right - left) for top, bottom, left, right in (inputs[tile], windows[tile])]
+
+        if low_vram:
+            # The pool holds one tile shape at a time, so finish each shape before the next.
+            # The largest first, so that the staging buffers it makes fit the others.
+            tiles.sort(key=tile_shapes, reverse=True)
+
+        # The queue serializes tile N's staging copy ahead of tile N+1's passes, so deferring
+        # the map_sync is safe, and the GPU works on later tiles while this one is copied out.
+        pending: deque = deque()
+
+        def resolve_oldest() -> None:
+            p_handle, p_ty, p_tx, p_th, p_tw, p_oy, p_ox = pending.popleft()
+            self._resolve_readback(p_handle, full_source_res[p_ty : p_ty + p_th, p_tx : p_tx + p_tw], (p_oy, p_ox))
+
+        pooled: list = []  # low VRAM: the tile_shapes the pool holds
         timing.lap("global bounds/setup")
         with timing.step("tiles"):
-            for ty in range(0, crop_h, tile_size):
-                for tx in range(0, crop_w, tile_size):
-                    tw, th = min(tile_size, crop_w - tx), min(tile_size, crop_h - ty)
-                    ix1, iy1 = max(0, x1 + tx - halo), max(0, y1 + ty - halo)
-                    ix2, iy2 = (
-                        min(w_rot, x1 + tx + tw + halo),
-                        min(h_rot, y1 + ty + th + halo),
-                    )
-                    maps_tile = np.ascontiguousarray(local_maps_rot[iy1:iy2, ix1:ix2]) if local_maps_rot is not None else None
-                    ox, oy = x1 + tx - ix1, y1 + ty - iy1
-                    if low_vram and pooled_shape not in (None, (iy2 - iy1, ix2 - ix1)):
-                        self._release_texture_pool()
-                    pooled_shape = (iy2 - iy1, ix2 - ix1)
-                    tile_res, _ = self.process_to_texture(
-                        img_rot[iy1:iy2, ix1:ix2],
-                        settings,
-                        scale_factor=scale_factor,
-                        tiling_mode=True,
-                        bounds_override=global_bounds,
-                        metered_anchor_override=global_metered_anchor,
-                        textural_range_override=global_textural_range,
-                        neutral_axis_override=global_neutral_axis,
-                        shadow_point_override=global_shadow_point,
-                        highlight_point_override=global_highlight_point,
-                        global_offset=(ix1, iy1),
-                        full_dims=(w_rot, h_rot),
-                        clahe_cdf_override=global_cdfs,
-                        apply_layout=False,
-                        vignette_full_crop=(crop_w, crop_h, tx - ox, ty - oy),
-                        local_maps=maps_tile,
-                        cam_xyz=cam_xyz,
-                        camera_wb=camera_wb,
-                        contrast_mask_override=global_mask,
-                        sabattier_sigma_override=sabattier_sigma,
-                        diffusion_override=global_diffusion,
-                    )
-                    handle = self._submit_readback(tile_res, slot=0 if low_vram else tile_index % 2)
-                    if low_vram:
-                        self._resolve_readback(handle, full_source_res[ty : ty + th, tx : tx + tw], (oy, ox))
-                    else:
-                        if pending is not None:
-                            p_handle, p_ty, p_tx, p_th, p_tw, p_oy, p_ox = pending
-                            self._resolve_readback(p_handle, full_source_res[p_ty : p_ty + p_th, p_tx : p_tx + p_tw], (p_oy, p_ox))
-                        pending = (handle, ty, tx, th, tw, oy, ox)
-                    tile_index += 1
-            if pending is not None:
-                p_handle, p_ty, p_tx, p_th, p_tw, p_oy, p_ox = pending
-                self._resolve_readback(p_handle, full_source_res[p_ty : p_ty + p_th, p_tx : p_tx + p_tw], (p_oy, p_ox))
+            for tile_index, (ty, tx) in enumerate(tiles):
+                tw, th = min(tile_size, crop_w - tx), min(tile_size, crop_h - ty)
+                top, bottom, left, right = windows[ty, tx]
+                iy1, iy2, ix1, ix2 = inputs[ty, tx]
+                maps_tile = np.ascontiguousarray(local_maps_rot[iy1:iy2, ix1:ix2]) if local_maps_rot is not None else None
+                ox, oy = x1 + tx - ix1, y1 + ty - iy1
+                shapes = tile_shapes((ty, tx))
+                if low_vram and pooled and pooled[0] != shapes[0]:
+                    while pending:
+                        resolve_oldest()
+                    self._release_texture_pool()
+                elif low_vram and pooled != shapes:
+                    self._drop_sources()
+                pooled = shapes
+                tile_res, _ = self.process_to_texture(
+                    img_rot[top:bottom, left:right],
+                    settings,
+                    scale_factor=scale_factor,
+                    tiling_mode=True,
+                    bounds_override=global_bounds,
+                    metered_anchor_override=global_metered_anchor,
+                    textural_range_override=global_textural_range,
+                    neutral_axis_override=global_neutral_axis,
+                    shadow_point_override=global_shadow_point,
+                    highlight_point_override=global_highlight_point,
+                    global_offset=(ix1, iy1),
+                    full_dims=(w_rot, h_rot),
+                    clahe_cdf_override=global_cdfs,
+                    apply_layout=False,
+                    vignette_full_crop=(crop_w, crop_h, tx - ox, ty - oy),
+                    local_maps=maps_tile,
+                    cam_xyz=cam_xyz,
+                    camera_wb=camera_wb,
+                    contrast_mask_override=global_mask,
+                    sabattier_sigma_override=sabattier_sigma,
+                    diffusion_override=global_diffusion,
+                    tile_padding=(left - ix1, top - iy1, ix2 - ix1, iy2 - iy1),
+                )
+                handle = self._submit_readback(tile_res, slot=tile_index % in_flight)
+                pending.append((handle, ty, tx, th, tw, oy, ox))
+                if len(pending) == in_flight:
+                    resolve_oldest()
+            while pending:
+                resolve_oldest()
             if low_vram:
                 self._release_texture_pool()
 
