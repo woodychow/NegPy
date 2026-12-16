@@ -48,8 +48,10 @@ from negpy.kernel.system.config import APP_CONFIG
 from negpy.kernel.system.logging import get_logger
 from negpy.kernel.system.memory import available_system_memory_bytes
 from negpy.kernel.system import timing
-from negpy.services.rendering.image_processor import ImageProcessor, preview_takes_unmix, read_source_base
+from negpy.services.rendering.image_processor import ImageProcessor, RenderAbandoned, preview_takes_unmix, read_source_base
 from negpy.services.rendering.prefetch_policy import MIN_RAM_RESERVE_BYTES
+from negpy.services.rendering.preview_manager import QuickDecodes
+from negpy.features.retouch.logic import downsample_ir
 
 logger = get_logger(__name__)
 
@@ -93,12 +95,47 @@ class _DecodeGate:
 _DECODE_MEMORY_GATE = _DecodeGate()
 
 
+def needs_drag_copies(raw: Any) -> bool:
+    return isinstance(raw, np.ndarray) and raw.ndim >= 2 and max(raw.shape[:2]) > APP_CONFIG.preview_render_size
+
+
+def _interactive_proxy(raw: Optional[Any]) -> Optional[Any]:
+    """Preview-resolution stand-in for an HQ buffer; None when one is not needed.
+
+    Every downstream cost scales with this buffer, so interactive frames render
+    against it rather than the full-resolution original.
+    """
+    if not needs_drag_copies(raw):
+        return None
+    scale = APP_CONFIG.preview_render_size / float(max(raw.shape[:2]))
+    w, h = max(1, round(raw.shape[1] * scale)), max(1, round(raw.shape[0] * scale))
+    return negpy_core.resize_area(np.ascontiguousarray(raw, dtype=np.float32), (w, h))
+
+
+def _interactive_ir_proxy(ir: Optional[Any], proxy: Optional[Any]) -> Optional[Any]:
+    """IR plane matched to ``proxy``'s shape, or None when no proxy is in use.
+
+    Not a plain resize: a defect is a *minimum* in IR transmittance, which area
+    averaging removes.
+    """
+    if proxy is None or not isinstance(ir, np.ndarray):
+        return None
+    h, w = proxy.shape[:2]
+    if ir.shape[:2] == (h, w):
+        return ir
+    return downsample_ir(ir, max(h, w), dims=(w, h))
+
+
+def drag_size_copies(raw: Any, ir: Any, detect: Any) -> tuple[Any, Any, Any]:
+    """What a slider drag renders in place of an HQ buffer and its planes; Nones for a small one."""
+    proxy = _interactive_proxy(raw)
+    return proxy, _interactive_ir_proxy(ir, proxy), _interactive_ir_proxy(detect, proxy)
+
+
 @dataclass(frozen=True)
 class FirstFrame:
-    """The drag-size copy of a newly loaded frame, rendered and painted ahead of the full one.
-    `load` is the generation of that load: once another has started, the full render is not wanted."""
+    """The drag-size copy of a newly loaded frame, rendered and painted ahead of the full one."""
 
-    load: int
     buffer: np.ndarray
     ir_buffer: Optional[np.ndarray] = None
     detect_buffer: Optional[np.ndarray] = None
@@ -136,6 +173,10 @@ class RenderTask:
     config_override: bool = False
     # Set on the first render of a load.
     first_frame: Optional[FirstFrame] = None
+    # The full frame is still loading: render nothing after the first one.
+    first_frame_only: bool = False
+    # The generation of the load `buffer` came from. Once another has started, the render stops.
+    load: Optional[int] = None
     # Decoder XYZ->camera matrix for this source; only the transparency transfer reads it.
     cam_xyz: Optional[list] = None
     # As-shot WB multipliers, needed only when the buffer was decoded without WB.
@@ -374,6 +415,8 @@ class RenderWorker(QObject):
         self._processor.on_slow_step = self.busy.emit
         # The controller's latest load, which it sets from the UI thread.
         self.load_generation = 0
+        # Called when a first frame needs the CPU no more, or will not come.
+        self.on_first_frame_out: Callable[[], None] = lambda: None
 
     @property
     def processor(self) -> ImageProcessor:
@@ -468,6 +511,7 @@ class RenderWorker(QObject):
             source_orientation=task.source_orientation,
             film_base=task.film_base,
         )
+        self.on_first_frame_out()
         if isinstance(result, GPUTexture):
             # The full render frees the pool this texture is in while the canvas still shows it.
             result = np.ascontiguousarray(result.readback()[:, :, :3])
@@ -486,16 +530,21 @@ class RenderWorker(QObject):
     @pyqtSlot(RenderTask)
     def process(self, task: RenderTask) -> None:
         """Executes the rendering pipeline for a single frame."""
+
+        def left() -> bool:
+            return task.load is not None and task.load != self.load_generation
+
         first = task.first_frame
         if first is not None:
-            if first.load == self.load_generation:
+            if not left():
                 try:
                     self._paint_first_frame(task, first)
                 except Exception:
                     logger.exception("First frame failed, going on to the full render")
-            if first.load != self.load_generation:
-                self.finished.emit(None, {"abandoned": True})
-                return
+            self.on_first_frame_out()
+        if task.first_frame_only or left():
+            self.finished.emit(None, {"abandoned": True})
+            return
         try:
             # The splash shares the file's source_hash but is the embedded JPEG, not the linear
             # decode, so isolate its cache identity and it cannot leak into the real render.
@@ -519,6 +568,7 @@ class RenderWorker(QObject):
                         gain_slices=task.gain_slices,
                         source_orientation=task.source_orientation,
                         film_base=task.film_base,
+                        abandoned=left,
                     )
 
                 # CPU renders have no in-shader histogram; bin the float output here.
@@ -566,6 +616,8 @@ class RenderWorker(QObject):
             self.finished.emit(result, metrics)
             self.metrics_updated.emit(metrics)
 
+        except RenderAbandoned:
+            self.finished.emit(None, {"abandoned": True})
         except Exception as e:
             logger.exception("Render pipeline failed")
             self.error.emit(str(e))
@@ -1302,6 +1354,9 @@ class AssetDiscoveryWorker(QObject):
         return result
 
 
+_FIRST_FRAME_WAIT_S = 0.5
+
+
 class PreviewLoadState:
     """Generations shared by the foreground and prefetch workers: a click on one obsoletes work queued on the other."""
 
@@ -1310,11 +1365,28 @@ class PreviewLoadState:
         self._latest_generation = 0
         self._cancelled_prefetch_generations: set[int] = set()
         self._foreground_path: str | None = None
+        # Set unless the first frame of the current load is on its way. Its render and the full
+        # decode both want every core, so the decode waits.
+        self._first_frame_out = threading.Event()
+        self._first_frame_out.set()
+
+    def begin_first_frame(self, generation: int) -> None:
+        with self._lock:
+            if generation == self._latest_generation:
+                self._first_frame_out.clear()
+
+    def end_first_frame(self) -> None:
+        self._first_frame_out.set()
+
+    def wait_for_first_frame(self) -> None:
+        """Bounded, as only the render's end or a new load ends it otherwise."""
+        self._first_frame_out.wait(_FIRST_FRAME_WAIT_S)
 
     def expect_generation(self, generation: int, file_path: str | None = None) -> None:
         """Obsoletes older preview work, except a running prefetch of *file_path*: the foreground load waits for it."""
         with self._lock:
             self._latest_generation = generation
+            self._first_frame_out.set()
             self._foreground_path = file_path
             self._cancelled_prefetch_generations = {
                 cancelled for cancelled in self._cancelled_prefetch_generations if cancelled >= generation
@@ -1352,6 +1424,9 @@ class PreviewLoadWorker(QObject):
     # (file_path, message): the error carries no path, so badge attribution needs this
     load_failed = pyqtSignal(str, str)
     prefetch_finished = pyqtSignal(int, str)
+    # (file_path, buffer, metadata, generation): the small preview of a full-resolution load, ahead of `finished`.
+    small_ready = pyqtSignal(str, object, object, int)
+    drag_copies = pyqtSignal(object, object)  # (full buffer, (its copy, the IR plane's, the dust plane's))
 
     def __init__(self, preview_service, state: PreviewLoadState | None = None) -> None:
         super().__init__()
@@ -1374,6 +1449,25 @@ class PreviewLoadWorker(QObject):
         with _DECODE_MEMORY_GATE.hold("foreground", task.file_path, abandoned=lambda: not self._is_current(task)) as entered:
             if entered and self._is_current(task):
                 self._process_locked(task)
+
+    @pyqtSlot(object, object, object)
+    def make_drag_copies(self, raw, ir, detect) -> None:
+        self.drag_copies.emit(raw, drag_size_copies(raw, ir, detect))
+
+    def _cached_small_preview(self, task: PreviewLoadTask):
+        return self._preview_service.peek_linear_preview(
+            task.file_path,
+            task.workspace_color_space,
+            use_camera_wb=task.use_camera_wb,
+            file_hash=task.file_hash,
+            half_slice=task.half_slice,
+            demosaic=task.demosaic,
+            positive_decode=task.positive_decode,
+            highlight_mode=task.highlight_mode,
+            bake_camera_wb=task.bake_camera_wb,
+            lens_corrections=task.lens_corrections,
+            lens_flatfield=task.lens_flatfield,
+        )
 
     def _process_prefetch(self, task: PreviewLoadTask) -> None:
         try:
@@ -1572,6 +1666,29 @@ class PreviewLoadWorker(QObject):
                     source_color,
                 )
                 return
+            found: list[tuple[str, Optional[bool]]] = []
+            small = self._cached_small_preview(task) if task.use_splash and task.full_resolution else None
+
+            def show(preview) -> None:
+                buffer, _dims, meta = preview
+                if self._is_current(task):
+                    self._state.begin_first_frame(task.generation)
+                    self.small_ready.emit(task.file_path, buffer, meta, task.generation)
+
+            def before_decode(quick: Optional[QuickDecodes]) -> None:
+                if quick is not None and small is None and task.use_splash and task.full_resolution:
+                    show(quick.small_preview())
+                if quick is not None and task.use_camera_wb and (task.detect_mode or task.detect_source):
+                    # On a few cores: the first frame is rendering on the others.
+                    negpy_core.set_background_thread(True)
+                    try:
+                        found.append(self._detect(task, None, quick.detection_scan))
+                    finally:
+                        negpy_core.set_background_thread(False)
+                self._state.wait_for_first_frame()
+
+            if small is not None:
+                show(small)
             if task.use_splash and not task.full_resolution:
                 # Open the file once; get splash + linear in a single pass.
                 sp, (raw, dims, metadata) = self._preview_service.load_splash_and_linear(
@@ -1589,6 +1706,7 @@ class PreviewLoadWorker(QObject):
                     bake_camera_wb=task.bake_camera_wb,
                     lens_corrections=task.lens_corrections,
                     lens_flatfield=task.lens_flatfield,
+                    before_decode=before_decode,
                 )
                 if not self._is_current(task):
                     return
@@ -1611,12 +1729,13 @@ class PreviewLoadWorker(QObject):
                     bake_camera_wb=task.bake_camera_wb,
                     lens_corrections=task.lens_corrections,
                     lens_flatfield=task.lens_flatfield,
+                    before_decode=before_decode,
                 )
                 if not self._is_current(task):
                     return
             source_cs = metadata.get("color_space") or WORKING_COLOR_SPACE
             ir_preview = metadata.get("ir_preview")
-            detected_mode, source_color = self._detect(task, raw)
+            detected_mode, source_color = found[0] if found else self._detect(task, raw)
             logger.info(
                 "load-timing preview_worker_total %.0fms (load->buffer) %s",
                 (time.perf_counter() - t0) * 1000,
@@ -1657,8 +1776,9 @@ class PreviewLoadWorker(QObject):
             self.error.emit(message)
             self.load_failed.emit(task.file_path, message)
 
-    def _detect(self, task: PreviewLoadTask, raw) -> tuple[str, Optional[bool]]:
-        """(detected mode or "", source is color film or None), each only when the task asks for it."""
+    def _detect(self, task: PreviewLoadTask, raw, scan: Optional[Callable[[], Any]] = None) -> tuple[str, Optional[bool]]:
+        """(detected mode or "", source is color film or None), each only when the task asks for it.
+        ``scan`` makes `decode_for_detection`'s buffer from a file that is open already."""
         if not (task.detect_mode or task.detect_source):
             return "", None
         from negpy.features.process.logic import detect_process_and_source
@@ -1666,11 +1786,11 @@ class PreviewLoadWorker(QObject):
         t0 = time.perf_counter()
         try:
             if not task.use_camera_wb:
-                scan = raw
+                source = raw
             else:
                 # Camera WB hides the C41 mask, so re-decode without WB. Lean: detect downsamples.
-                scan = self._preview_service.decode_for_detection(task.file_path)
-            mode, source_color = detect_process_and_source(scan)
+                source = scan() if scan is not None else self._preview_service.decode_for_detection(task.file_path)
+            mode, source_color = detect_process_and_source(source)
             logger.info(
                 "load-timing detect %.0fms mode=%s source_color=%s (re_decode=%s) %s",
                 (time.perf_counter() - t0) * 1000,

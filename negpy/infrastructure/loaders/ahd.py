@@ -111,6 +111,12 @@ def ahd_postprocess(
     return negpy_core.ahd_from_cells(cells, size, pattern, rgb_cam)
 
 
+def half_size_is_quick(raw: Any, path: str, use_camera_wb: bool) -> bool:
+    """True where `postprocess` makes a half-size decode here, with this or no white balance: in a
+    few milliseconds, and leaving `raw` as it was."""
+    return _is_bayer(raw) and _levels(raw, path, use_camera_wb, None if use_camera_wb else [1, 1, 1, 1], None) is not None
+
+
 def half_postprocess(
     raw: Any,
     path: str,

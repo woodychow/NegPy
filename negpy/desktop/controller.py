@@ -65,6 +65,8 @@ from negpy.desktop.workers.render import (
     PreviewLoadState,
     PreviewLoadWorker,
     FirstFrame,
+    drag_size_copies,
+    needs_drag_copies,
     RenderTask,
     RenderWorker,
     TestStripTask,
@@ -240,7 +242,7 @@ from negpy.services.assets.thumbnail_fingerprint import (
     thumbnail_fingerprint,
 )
 from negpy.services.assets import semantic_model
-from negpy.features.retouch.logic import downsample_ir, trace_scratch
+from negpy.features.retouch.logic import trace_scratch
 from negpy.features.retouch.models import HEAL_SIZE_MAX, HEAL_SIZE_MIN, RetouchConfig
 from negpy.features.pickbetter.logic import (
     apply_pick,
@@ -311,36 +313,6 @@ def _rig_fields(light: str) -> dict:
     """The decode and print stock the scanning-setup rule gives a camera under `light`."""
     linear_raw, paper = scan_setup_values("camera", light)
     return {"linear_raw": linear_raw, "paper_profile": paper}
-
-
-def _interactive_proxy(raw: Optional[Any]) -> Optional[Any]:
-    """Preview-resolution stand-in for an HQ buffer; None when one is not needed.
-
-    Every downstream cost scales with this buffer, so interactive frames render
-    against it rather than the full-resolution original.
-    """
-    if not isinstance(raw, np.ndarray) or raw.ndim < 2:
-        return None
-    long_edge = max(raw.shape[:2])
-    if long_edge <= APP_CONFIG.preview_render_size:
-        return None
-    scale = APP_CONFIG.preview_render_size / float(long_edge)
-    w, h = max(1, round(raw.shape[1] * scale)), max(1, round(raw.shape[0] * scale))
-    return negpy_core.resize_area(np.ascontiguousarray(raw, dtype=np.float32), (w, h))
-
-
-def _interactive_ir_proxy(ir: Optional[Any], proxy: Optional[Any]) -> Optional[Any]:
-    """IR plane matched to ``proxy``'s shape, or None when no proxy is in use.
-
-    Not a plain resize: a defect is a *minimum* in IR transmittance, which area
-    averaging removes.
-    """
-    if proxy is None or not isinstance(ir, np.ndarray):
-        return None
-    h, w = proxy.shape[:2]
-    if ir.shape[:2] == (h, w):
-        return ir
-    return downsample_ir(ir, max(h, w), dims=(w, h))
 
 
 def _capture_import_key(path: str) -> str:
@@ -590,6 +562,7 @@ class AppController(QObject):
     export_finished = pyqtSignal(float, list, str)  # elapsed seconds, the failed files' messages, the one folder written to
     render_requested = pyqtSignal(RenderTask)
     preview_load_requested = pyqtSignal(PreviewLoadTask)
+    drag_copies_requested = pyqtSignal(object, object, object)  # (full buffer, IR plane, dust plane)
     prefetch_load_requested = pyqtSignal(PreviewLoadTask)
     normalization_requested = pyqtSignal(NormalizationTask)
     background_normalization_requested = pyqtSignal(NormalizationTask)
@@ -912,6 +885,7 @@ class AppController(QObject):
 
         self.preview_load_thread = QThread()
         self.preview_load_state = PreviewLoadState()
+        self.render_worker.on_first_frame_out = self.preview_load_state.end_first_frame
         self.preview_load_worker = PreviewLoadWorker(self.preview_service, state=self.preview_load_state)
         self.preview_load_worker.moveToThread(self.preview_load_thread)
         self.preview_load_thread.start()
@@ -1004,6 +978,8 @@ class AppController(QObject):
         self._preview_load_t0 = 0.0
         # The canvas has no render of the loaded file yet, only its splash or the previous file.
         self._awaits_first_frame = False
+        # The buffer whose drag-size copies the loader was asked for.
+        self._drag_copies_source: Optional[Any] = None
         self._requested_file_path: str = ""
         self._foreground_preview_generation: Optional[int] = None
         self._neighbor_prefetch_generation: Optional[int] = None
@@ -1253,6 +1229,9 @@ class AppController(QObject):
 
         self.preview_load_requested.connect(self.preview_load_worker.process)
         self.preview_load_worker.splash.connect(self._on_splash_preview)
+        self.preview_load_worker.small_ready.connect(self._on_small_preview)
+        self.drag_copies_requested.connect(self.preview_load_worker.make_drag_copies)
+        self.preview_load_worker.drag_copies.connect(self._on_drag_copies)
         self.preview_load_worker.finished.connect(self._on_preview_loaded)
         self.preview_load_worker.vram_capped.connect(self._on_hq_preview_vram_capped)
         self.preview_load_worker.error.connect(self._on_preview_load_error)
@@ -3503,11 +3482,9 @@ class AppController(QObject):
         self.state.preview_lens_path = file_path
         self.state.preview_lens_token = decoded_lens_token
         self._decoded_source_token = source_token(self.state.config)
-        self.state.preview_proxy = _interactive_proxy(raw)
         self.state.preview_ir = ir_preview
-        self.state.preview_ir_proxy = _interactive_ir_proxy(ir_preview, self.state.preview_proxy)
         self.state.preview_detect = detect_preview
-        self.state.preview_detect_proxy = _interactive_ir_proxy(detect_preview, self.state.preview_proxy)
+        self._set_drag_copies((None, None, None))
         self.state.has_ir = ir_preview is not None
         if not self.state.has_ir and self.state.dust_overlay_mode == "ir":
             self.state.dust_overlay_mode = "off"
@@ -3524,6 +3501,63 @@ class AppController(QObject):
         else:
             self.request_render()
         self._neighbor_prefetch_generation = self._prefetch_gen
+
+    def _set_drag_copies(self, copies: tuple[Any, Any, Any]) -> None:
+        self.state.preview_proxy, self.state.preview_ir_proxy, self.state.preview_detect_proxy = copies
+
+    def _ensure_drag_copies(self) -> None:
+        """Make the drag-size copies now, for a drag or a tool that starts before the loader made them."""
+        if self.state.preview_proxy is None:
+            self._set_drag_copies(drag_size_copies(self.state.preview_raw, self.state.preview_ir, self.state.preview_detect))
+
+    def _request_drag_copies(self) -> None:
+        """Have the loader make them once the first full render is out of the way, not the UI thread."""
+        raw = self.state.preview_raw
+        if self.state.preview_proxy is None and raw is not self._drag_copies_source and needs_drag_copies(raw):
+            self._drag_copies_source = raw
+            self.drag_copies_requested.emit(raw, self.state.preview_ir, self.state.preview_detect)
+
+    def _on_drag_copies(self, raw: Any, copies: tuple[Any, Any, Any]) -> None:
+        if raw is self.state.preview_raw and self.state.preview_proxy is None:
+            self._set_drag_copies(copies)
+
+    def _on_small_preview(self, file_path: str, buffer: Any, metadata: dict, generation: int) -> None:
+        """Render and paint a load's small preview while its full decode waits."""
+        st = self.state
+        if (
+            self._requested_file_path != file_path
+            or self._is_stale_preview(generation)
+            or not self._awaits_first_frame
+            or self._is_rendering
+            or st.active_tool in UNCROPPED_PREVIEW_TOOLS
+            or st.average_peek
+            or self.active_diptych() is not None
+        ):
+            self.preview_load_state.end_first_frame()
+            return
+        # As `_on_preview_loaded` sets them for this file's full buffer.
+        st.preview_cam_xyz, st.preview_camera_wb = metadata.get("cam_xyz"), metadata.get("camera_wb")
+        st.preview_orientation = int(metadata.get("orientation") or 1)
+        cam_xyz, camera_wb = self._effective_cam_xyz()
+        self._is_rendering = True
+        self.render_requested.emit(
+            RenderTask(
+                buffer=buffer,
+                config=st.config,
+                source_hash=st.current_file_hash or "preview",
+                first_frame=FirstFrame(buffer, metadata.get("ir_preview"), metadata.get("detect_preview")),
+                first_frame_only=True,
+                load=generation,
+                preview_size=float(max(buffer.shape[:2])),
+                gpu_enabled=st.gpu_enabled,
+                memo_key=self._expected_render_key,
+                cam_xyz=cam_xyz,
+                camera_wb=camera_wb,
+                gain_slices=self._preview_gain_slices(None),
+                source_orientation=st.preview_orientation,
+                film_base=self.film_base(),
+            )
+        )
 
     def _schedule_prefetch_neighbors(self) -> None:
         generation = self._prefetch_gen
@@ -8467,6 +8501,7 @@ class AppController(QObject):
 
     def chart_fit_source(self) -> Optional[ChartSource]:
         """The open frame as the preview renders it, for Measure from Chart; None with no frame or on a diptych."""
+        self._ensure_drag_copies()
         raw = self.state.preview_proxy if self.state.preview_proxy is not None else self.state.preview_raw
         if raw is None or self.active_diptych() is not None:
             return None
@@ -8711,6 +8746,8 @@ class AppController(QObject):
         ir_buffer = self.state.preview_ir
         detect_buffer = self.state.preview_detect
         crop_preview_full = self.state.active_tool in UNCROPPED_PREVIEW_TOOLS
+        if interactive or crop_preview_full:
+            self._ensure_drag_copies()
         if (interactive or crop_preview_full) and self.state.preview_proxy is not None:
             preview_raw = self.state.preview_proxy
             # The IR and detection planes must follow the image they are read against.
@@ -8738,6 +8775,7 @@ class AppController(QObject):
             source_hash=self.state.current_file_hash or "preview",
             # A memo key marks a plain render of the edit. A diptych renders half by half.
             first_frame=self._first_frame_of_load() if memo_key and dip is None else None,
+            load=self._prefetch_gen if memo_key else None,
             preview_size=target_size,
             gpu_enabled=self.state.gpu_enabled,
             # A drag of the edit itself reads metrics back from the proxy, so the Analysis
@@ -10455,22 +10493,24 @@ class AppController(QObject):
     def _first_frame_of_load(self) -> Optional[FirstFrame]:
         """What the next render paints before the full frame, or None when the canvas already shows
         this file or the frame has no drag-size copy."""
-        proxy = self.state.preview_proxy
-        if not self._awaits_first_frame or proxy is None:
+        if not self._awaits_first_frame:
             return None
-        return FirstFrame(self._prefetch_gen, proxy, self.state.preview_ir_proxy, self.state.preview_detect_proxy)
+        self._ensure_drag_copies()
+        proxy = self.state.preview_proxy
+        if proxy is None:
+            return None
+        return FirstFrame(proxy, self.state.preview_ir_proxy, self.state.preview_detect_proxy)
 
     def _on_first_frame(self, metrics: Dict[str, Any]) -> None:
         """Paint a load's FirstFrame; `_on_render_finished` replaces it."""
         if self._renders_another_frame(metrics) or not self._awaits_first_frame or self.state.peek_frame is not None:
             return
         self._awaits_first_frame = False
-        if self._first_render_t0 is not None:
-            logger.info(
-                "load-timing first_frame %.0fms (buffer -> painted at drag size) %s",
-                (time.perf_counter() - self._first_render_t0) * 1000,
-                self.state.current_file_path,
-            )
+        logger.info(
+            "load-timing first_frame %.0fms (load request -> painted at drag size) %s",
+            (time.perf_counter() - self._preview_load_t0) * 1000,
+            self.state.current_file_path,
+        )
         with self.state.metrics_lock:
             self.state.last_metrics.update(metrics)
             _stamp_render_serial(self.state.last_metrics, metrics)
@@ -10583,6 +10623,7 @@ class AppController(QObject):
             AppController._continue_background_work(self)
             return
 
+        self._request_drag_copies()
         self._dispatch_pending_render()
         AppController._continue_background_work(self)
 

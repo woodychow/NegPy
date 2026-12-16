@@ -56,6 +56,7 @@ def _stub(memo, **overrides):
         image_updated=MagicMock(),
         _schedule_export_view=MagicMock(),
         _update_thumbnail_from_state=MagicMock(),
+        _request_drag_copies=MagicMock(),
         set_status=MagicMock(),
         render_requested=MagicMock(),
     )

@@ -423,6 +423,10 @@ def _part_params(params: WorkspaceConfig, index: int) -> WorkspaceConfig:
     return dc_replace(params, rgbscan=rgbscan)
 
 
+class RenderAbandoned(Exception):
+    """``run_pipeline`` stopped between two steps because its ``abandoned`` said so."""
+
+
 class ImageProcessor:
     """
     Coordinates multi-backend image processing.
@@ -822,11 +826,18 @@ class ImageProcessor:
         source_orientation: int = 1,
         film_base: Optional[tuple] = None,
         wants_fade_grid: bool = False,
+        abandoned: Optional[Callable[[], bool]] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
         """Runs the pipeline; returns the result (ndarray or GPUTexture) and metrics. ``source_baked``:
         *img* already holds the painted heals. ``skip_flatfield``: *img* is already flat-fielded.
         ``gain_slices`` and ``source_orientation``: the ``slice_half`` cuts and the EXIF orientation
-        of *img*, for the flat-field gain."""
+        of *img*, for the flat-field gain. ``abandoned`` is asked between the slow steps; True raises
+        `RenderAbandoned`."""
+
+        def go_on() -> None:
+            if abandoned is not None and abandoned():
+                raise RenderAbandoned
+
         # Flat-field is a source pre-correction, before geometry and crop. Folding its token
         # into source_hash invalidates the engine cache when it changes. Stitch buffers arrive
         # per-part flat-fielded, because correcting the composite canvas as one frame would
@@ -884,6 +895,7 @@ class ImageProcessor:
             paint_planes = None if source_baked else self._paint_plane(img, settings, detect_buffer)
             img, ir_corrected_mask, ir_degenerate, ir_routed = self._ir_bake(img, ir_buffer, settings, auto_hash)
             timing.lap("IR repair")
+            go_on()
 
             orig_ret = settings.retouch
             detected_dust, hair_masks = self._detect_luma(settings, img, auto_hash, detect_buffer)
@@ -892,12 +904,14 @@ class ImageProcessor:
                 detected_dust, hair_masks = _without_ir(detected_dust, hair_masks, ir_corrected_mask)
             dust_label = _dust_step_label(orig_ret)
             timing.lap("dust detect")
+            go_on()
             img = self._luma_bake(img, detected_dust, auto_hash + hair_bake_token(orig_ret), dust_label)
             timing.lap("dust repair")
             manual_routed: List[np.ndarray] = []
             if not source_baked:
                 img, manual_routed = self._manual_bake(img, settings, repair_hash, paint_planes)
             timing.lap("heal")
+            go_on()
             extra = ([] if ir_routed is None else [ir_routed]) + manual_routed
             if extra:
                 hair_masks = hair_masks + extra  # never mutate the cached list
@@ -910,6 +924,7 @@ class ImageProcessor:
             img = self._clone_bake(img, settings)
             timing.lap("clone")
 
+        go_on()
         source_hash = base_hash + hair_token + f"|res{w_cols}x{h_orig}" + _camera_token(cam_xyz, camera_wb)
 
         scale_factor = render_scale_factor(img.shape)

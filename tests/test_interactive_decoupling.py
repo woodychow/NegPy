@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 
-from negpy.desktop.controller import _interactive_ir_proxy, _interactive_proxy
+from negpy.desktop.workers.render import _interactive_ir_proxy, _interactive_proxy
 from negpy.kernel.system.config import APP_CONFIG
 
 
@@ -100,6 +100,7 @@ class TestSettleOnlyWorkIsSkipped(unittest.TestCase):
             image_updated=MagicMock(),
             _schedule_export_view=MagicMock(),
             _update_thumbnail_from_state=MagicMock(),
+            _request_drag_copies=MagicMock(),
             set_status=MagicMock(),
             render_requested=MagicMock(),
         )

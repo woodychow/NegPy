@@ -1,7 +1,7 @@
 import os
 import time
 from collections.abc import Callable
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, NamedTuple, Optional, Sequence, Tuple
 
 import negpy_core
 import numpy as np
@@ -11,7 +11,7 @@ import rawpy
 from negpy.domain.types import Dimensions, ImageBuffer
 from negpy.infrastructure.capture.raw_demosaic import _user_sat
 from negpy.infrastructure.display.color_spaces import WORKING_COLOR_SPACE
-from negpy.infrastructure.loaders.ahd import postprocess
+from negpy.infrastructure.loaders.ahd import half_size_is_quick, postprocess
 from negpy.infrastructure.loaders.factory import loader_factory
 from negpy.infrastructure.loaders.helpers import (
     NonStandardFileWrapper,
@@ -126,6 +126,20 @@ def _linear_preview_key(
         highlight_mode=highlight_mode,
         bake_camera_wb=bake_camera_wb,
     )
+
+
+class QuickDecodes(NamedTuple):
+    """Half-size decodes of an open raw whose full decode has yet to start, a few milliseconds each."""
+
+    # The result of ``load_linear_preview`` without ``full_resolution``.
+    small_preview: Callable[[], Tuple[ImageBuffer, Dimensions, dict]]
+    # The result of ``decode_for_detection``.
+    detection_scan: Callable[[], ImageBuffer]
+
+
+# Called once between the unpacking of a raw and its decode, which waits for it. None where the
+# quick decodes are not quick.
+BeforeDecode = Callable[[Optional[QuickDecodes]], None]
 
 
 class PreviewManager:
@@ -317,10 +331,12 @@ class PreviewManager:
         wb_override: Optional[Sequence[float]] = None,
         lens_corrections: LensCorrections = LensCorrections(),
         lens_flatfield: FlatFieldConfig = FlatFieldConfig(),
+        before_decode: Optional[BeforeDecode] = None,
+        keep_open: bool = False,
     ) -> Tuple[ImageBuffer, Dimensions, dict]:
         """
-        Decode and resize a linear preview from an already-open raw object.
-        Handles cache write on completion.
+        Decode and resize a linear preview from an already-open raw object, which it closes
+        unless ``keep_open``. Handles cache write on completion.
 
         ``bake_camera_wb`` applies this file's own white balance even on a path that
         otherwise decodes neutral — resolved by the caller via
@@ -394,6 +410,38 @@ class PreviewManager:
         # NonStandardFileWrapper has no camera calibration to read; its postprocess ignores user_sat anyway.
         user_sat = None if isinstance(raw, NonStandardFileWrapper) else _user_sat(raw)
 
+        if before_decode is not None:
+            quick = None
+            if (
+                highlight_mode == 0
+                and DemosaicMode(demosaic) == DemosaicMode.AUTO
+                and half_size_is_quick(raw, file_path, use_camera_wb_flag)
+            ):
+                quick = QuickDecodes(
+                    lambda: self._load_from_open_raw(
+                        raw,
+                        dict(metadata),
+                        file_path,
+                        color_space,
+                        use_camera_wb,
+                        full_resolution=False,
+                        file_hash=None,
+                        half_slice=half_slice,
+                        demosaic=demosaic,
+                        positive_decode=positive_decode,
+                        should_cancel=should_cancel,
+                        bake_camera_wb=bake_camera_wb,
+                        lens_corrections=lens_corrections,
+                        lens_flatfield=lens_flatfield,
+                        keep_open=True,
+                    ),
+                    lambda: self._detection_scan(raw, file_path),
+                )
+            before_decode(quick)
+            if should_cancel is not None and should_cancel():
+                raw.close()
+                raise InterruptedError("preview load cancelled")
+
         t_pp = time.perf_counter()
         rgb = postprocess(
             raw,
@@ -426,7 +474,7 @@ class PreviewManager:
         metadata["cam_xyz"] = camera_xyz_matrix(raw)
         # Only needed when use_camera_wb is False; harmless otherwise.
         metadata["camera_wb"] = camera_wb_multipliers(raw, file_path)
-        if isinstance(raw, rawpy.RawPy):
+        if isinstance(raw, rawpy.RawPy) and not keep_open:
             raw.close()
         if should_cancel is not None and should_cancel():
             raise InterruptedError("preview load cancelled")
@@ -606,6 +654,7 @@ class PreviewManager:
         wb_override: Optional[Sequence[float]] = None,
         lens_corrections: LensCorrections = LensCorrections(),
         lens_flatfield: FlatFieldConfig = FlatFieldConfig(),
+        before_decode: Optional[BeforeDecode] = None,
     ) -> Tuple[ImageBuffer, Dimensions, dict]:
         """
         Loads linear RGB, downsamples for display.
@@ -690,6 +739,7 @@ class PreviewManager:
                 wb_override=wb_override,
                 lens_corrections=lens_corrections,
                 lens_flatfield=lens_flatfield,
+                before_decode=before_decode,
             )
         log(
             "load-timing load_linear_preview %.0fms (decode %.0fms + open)",
@@ -697,6 +747,31 @@ class PreviewManager:
             (time.perf_counter() - t_decode) * 1000,
         )
         return out, dims, meta
+
+    @staticmethod
+    def _detection_scan(raw: Any, file_path: str) -> ImageBuffer:
+        """``decode_for_detection`` of an open raw."""
+        demosaic = rawpy.DemosaicAlgorithm.LINEAR
+        # half_size casts X-Trans channel ratios and skews detection. Bayer is fine.
+        post_kw: dict = {} if (isinstance(raw, NonStandardFileWrapper) or is_xtrans(raw)) else {"half_size": True}
+        # NonStandardFileWrapper has no camera calibration to read; its postprocess ignores user_sat anyway.
+        user_sat = None if isinstance(raw, NonStandardFileWrapper) else _user_sat(raw)
+        rgb = postprocess(
+            raw,
+            file_path,
+            gamma=(1, 1),
+            no_auto_bright=True,
+            adjust_maximum_thr=0.0,
+            user_sat=user_sat,  # calibrated linearity limit, not the format's generic max
+            use_camera_wb=False,
+            user_wb=[1, 1, 1, 1],
+            output_bps=16,
+            output_color=rawpy.ColorSpace.raw,
+            demosaic_algorithm=demosaic,
+            user_flip=0,
+            **post_kw,
+        )
+        return uint16_to_float32(ensure_rgb(rgb))
 
     def decode_for_detection(self, file_path: str) -> Optional[ImageBuffer]:
         """No-WB linear decode for autodetect outside the preview cache."""
@@ -707,27 +782,7 @@ class PreviewManager:
                 preview_max_edge=APP_CONFIG.preview_render_size,
             )
             with ctx_mgr as raw:
-                demosaic = rawpy.DemosaicAlgorithm.LINEAR
-                # half_size casts X-Trans channel ratios and skews detection. Bayer is fine.
-                post_kw: dict = {} if (isinstance(raw, NonStandardFileWrapper) or is_xtrans(raw)) else {"half_size": True}
-                # NonStandardFileWrapper has no camera calibration to read; its postprocess ignores user_sat anyway.
-                user_sat = None if isinstance(raw, NonStandardFileWrapper) else _user_sat(raw)
-                rgb = postprocess(
-                    raw,
-                    file_path,
-                    gamma=(1, 1),
-                    no_auto_bright=True,
-                    adjust_maximum_thr=0.0,
-                    user_sat=user_sat,  # calibrated linearity limit, not the format's generic max
-                    use_camera_wb=False,
-                    user_wb=[1, 1, 1, 1],
-                    output_bps=16,
-                    output_color=rawpy.ColorSpace.raw,
-                    demosaic_algorithm=demosaic,
-                    user_flip=0,
-                    **post_kw,
-                )
-            return uint16_to_float32(ensure_rgb(rgb))
+                return self._detection_scan(raw, file_path)
         except Exception:
             logger.exception("detection decode failed: %s", file_path)
             return None
@@ -1001,6 +1056,7 @@ class PreviewManager:
         bake_camera_wb: bool = False,
         lens_corrections: LensCorrections = LensCorrections(),
         lens_flatfield: FlatFieldConfig = FlatFieldConfig(),
+        before_decode: Optional[BeforeDecode] = None,
     ) -> Tuple[Optional[Tuple[ImageBuffer, Dimensions]], Tuple[ImageBuffer, Dimensions, dict]]:
         """
         Open the RAW file once and return both the splash preview and the linear
@@ -1091,6 +1147,7 @@ class PreviewManager:
                 bake_camera_wb=bake_camera_wb,
                 lens_corrections=lens_corrections,
                 lens_flatfield=lens_flatfield,
+                before_decode=before_decode,
             )
         log(
             "load-timing load_splash_and_linear %.0fms (decode %.0fms + open)",

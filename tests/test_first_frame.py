@@ -24,7 +24,7 @@ class _FakeTexture:
 
 
 def _task(load=7, **kwargs):
-    first = FirstFrame(load, np.zeros((*SMALL, 3), np.float32), None, np.zeros(SMALL, np.float32))
+    first = FirstFrame(np.zeros((*SMALL, 3), np.float32), None, np.zeros(SMALL, np.float32))
     return RenderTask(
         buffer=np.zeros((*FULL, 3), np.float32),
         config=DEFAULT_WORKSPACE_CONFIG,
@@ -32,6 +32,7 @@ def _task(load=7, **kwargs):
         preview_size=120.0,
         memo_key="k",
         first_frame=first,
+        load=load,
         **kwargs,
     )
 
@@ -41,6 +42,7 @@ def _run(task, pipeline, generation=7):
     worker = RenderWorker.__new__(RenderWorker)
     super(RenderWorker, worker).__init__()
     worker.load_generation = generation
+    worker.on_first_frame_out = lambda: None
     calls, emitted = [], []
 
     def run_pipeline(img, *args, **kwargs):
@@ -164,7 +166,7 @@ def _metrics(c, **extra):
 def test_the_first_render_of_a_load_asks_for_a_first_frame(controller):
     task = _load(controller)
     assert task.first_frame is not None and task.first_frame.buffer.shape[:2] == SMALL
-    assert task.first_frame.load == controller._prefetch_gen == controller.render_worker.load_generation
+    assert task.load == controller._prefetch_gen == controller.render_worker.load_generation
 
 
 def test_no_first_frame_without_a_drag_size_copy(controller):
