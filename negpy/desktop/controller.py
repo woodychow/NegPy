@@ -64,6 +64,7 @@ from negpy.desktop.workers.render import (
     PreviewLoadTask,
     PreviewLoadState,
     PreviewLoadWorker,
+    FirstFrame,
     RenderTask,
     RenderWorker,
     TestStripTask,
@@ -1001,6 +1002,8 @@ class AppController(QObject):
         #: The texture the canvas is displaying, kept alive across back-to-back reloads.
         self._spared_texture: Optional[GPUTexture] = None
         self._preview_load_t0 = 0.0
+        # The canvas has no render of the loaded file yet, only its splash or the previous file.
+        self._awaits_first_frame = False
         self._requested_file_path: str = ""
         self._foreground_preview_generation: Optional[int] = None
         self._neighbor_prefetch_generation: Optional[int] = None
@@ -1150,6 +1153,7 @@ class AppController(QObject):
         self.render_worker.pick_better_finished.connect(self.on_pick_better_finished)
         self.render_worker.strip_progress.connect(self.on_strip_progress)
         self.render_worker.busy.connect(self._on_render_busy)
+        self.render_worker.first_frame.connect(self._on_first_frame)
         self.render_worker.finished.connect(self._on_render_finished)
         self.render_worker.metrics_updated.connect(self._on_metrics_updated)
         self.render_worker.error.connect(self._on_render_error)
@@ -3215,6 +3219,7 @@ class AppController(QObject):
         """
         self._prefetch_gen += 1
         self.preview_load_state.expect_generation(self._prefetch_gen, file_path)
+        self.render_worker.load_generation = self._prefetch_gen
         self._cancel_neighbor_prefetch()
         self._foreground_preview_generation = self._prefetch_gen
         self._pause_background_thumbnails()
@@ -3250,6 +3255,7 @@ class AppController(QObject):
             else None
         )
 
+        self._awaits_first_frame = memo is None and (self._awaits_first_frame or not keep_preview)
         if not preserve_zoom:
             self.zoom_requested.emit(1.0)
         if memo is None:
@@ -8730,6 +8736,8 @@ class AppController(QObject):
             config=config_override if config_override is not None else self.state.config,
             config_override=config_override is not None,
             source_hash=self.state.current_file_hash or "preview",
+            # A memo key marks a plain render of the edit. A diptych renders half by half.
+            first_frame=self._first_frame_of_load() if memo_key and dip is None else None,
             preview_size=target_size,
             gpu_enabled=self.state.gpu_enabled,
             # A drag of the edit itself reads metrics back from the proxy, so the Analysis
@@ -10436,11 +10444,38 @@ class AppController(QObject):
 
     def _renders_another_frame(self, metrics: Dict[str, Any]) -> bool:
         """Reject pixels and measurements for a different file or superseded edit."""
+        if metrics.get("abandoned"):
+            return True
         src = metrics.get("source_hash")
         key = metrics.get("memo_key")
         return (src is not None and src != (self.state.current_file_hash or "preview")) or bool(
             key and self._expected_render_key and key != self._expected_render_key
         )
+
+    def _first_frame_of_load(self) -> Optional[FirstFrame]:
+        """What the next render paints before the full frame, or None when the canvas already shows
+        this file or the frame has no drag-size copy."""
+        proxy = self.state.preview_proxy
+        if not self._awaits_first_frame or proxy is None:
+            return None
+        return FirstFrame(self._prefetch_gen, proxy, self.state.preview_ir_proxy, self.state.preview_detect_proxy)
+
+    def _on_first_frame(self, metrics: Dict[str, Any]) -> None:
+        """Paint a load's FirstFrame; `_on_render_finished` replaces it."""
+        if self._renders_another_frame(metrics) or not self._awaits_first_frame or self.state.peek_frame is not None:
+            return
+        self._awaits_first_frame = False
+        if self._first_render_t0 is not None:
+            logger.info(
+                "load-timing first_frame %.0fms (buffer -> painted at drag size) %s",
+                (time.perf_counter() - self._first_render_t0) * 1000,
+                self.state.current_file_path,
+            )
+        with self.state.metrics_lock:
+            self.state.last_metrics.update(metrics)
+            _stamp_render_serial(self.state.last_metrics, metrics)
+            self.state.last_metrics["splash"] = False
+        self.image_updated.emit()
 
     def _on_render_finished(self, _result: Any, metrics: Dict[str, Any]) -> None:
         self._is_rendering = False
@@ -10473,6 +10508,7 @@ class AppController(QObject):
                 self.state.current_file_path,
             )
             self._first_render_t0 = None
+        self._awaits_first_frame = False
 
         # Config is replaced wholesale on every edit, so identity detects any change.
         # Not mid-gesture: the filmstrip only has to be right once the drag settles.

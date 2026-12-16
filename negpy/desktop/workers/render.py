@@ -94,6 +94,17 @@ _DECODE_MEMORY_GATE = _DecodeGate()
 
 
 @dataclass(frozen=True)
+class FirstFrame:
+    """The drag-size copy of a newly loaded frame, rendered and painted ahead of the full one.
+    `load` is the generation of that load: once another has started, the full render is not wanted."""
+
+    load: int
+    buffer: np.ndarray
+    ir_buffer: Optional[np.ndarray] = None
+    detect_buffer: Optional[np.ndarray] = None
+
+
+@dataclass(frozen=True)
 class RenderTask:
     """Immutable rendering request payload."""
 
@@ -123,6 +134,8 @@ class RenderTask:
     wants_thumbnail: bool = False
     # `config` is a view of the edit, not the edit, so the pixels get no render identity.
     config_override: bool = False
+    # Set on the first render of a load.
+    first_frame: Optional[FirstFrame] = None
     # Decoder XYZ->camera matrix for this source; only the transparency transfer reads it.
     cam_xyz: Optional[list] = None
     # As-shot WB multipliers, needed only when the buffer was decoded without WB.
@@ -347,6 +360,7 @@ class RenderWorker(QObject):
     """
 
     finished = pyqtSignal(object, dict)  # (ndarray|GPUTexture, metrics)
+    first_frame = pyqtSignal(dict)  # metrics of a task's FirstFrame, pixels included
     metrics_updated = pyqtSignal(dict)  # Late-arriving metrics (histogram, etc.)
     strip_finished = pyqtSignal(object, object, object)  # (one mosaic ndarray per quarter-turn, content_rect|None, tiles|None)
     strip_progress = pyqtSignal(int, int)  # (patches printed, total)
@@ -358,6 +372,8 @@ class RenderWorker(QObject):
         super().__init__()
         self._processor = ImageProcessor()
         self._processor.on_slow_step = self.busy.emit
+        # The controller's latest load, which it sets from the UI thread.
+        self.load_generation = 0
 
     @property
     def processor(self) -> ImageProcessor:
@@ -436,9 +452,50 @@ class RenderWorker(QObject):
         gap = gap_px(left.shape[along], right.shape[along], task.gutter_thickness)
         return join_halves(left, right, gap, axis=task.split_axis), metrics
 
+    def _paint_first_frame(self, task: RenderTask, first: FirstFrame) -> None:
+        result, metrics = self._processor.run_pipeline(
+            first.buffer,
+            task.config,
+            task.source_hash,
+            render_size_ref=float(max(first.buffer.shape[:2])),
+            prefer_gpu=task.gpu_enabled,
+            readback_metrics=False,
+            ir_buffer=first.ir_buffer,
+            detect_buffer=first.detect_buffer,
+            cam_xyz=task.cam_xyz,
+            camera_wb=task.camera_wb,
+            gain_slices=task.gain_slices,
+            source_orientation=task.source_orientation,
+            film_base=task.film_base,
+        )
+        if isinstance(result, GPUTexture):
+            # The full render frees the pool this texture is in while the canvas still shows it.
+            result = np.ascontiguousarray(result.readback()[:, :, :3])
+        metrics.update(
+            base_positive=result,
+            render_long_edge=int(max(first.buffer.shape[:2])),
+            source_hash=task.source_hash,
+            memo_key=task.memo_key,
+            crop_preview_full=False,
+            # Not the pixels of the edit at full size, so no thumbnail may be made of them.
+            render_identity=None,
+            thumbnail_source=None,
+        )
+        self.first_frame.emit(metrics)
+
     @pyqtSlot(RenderTask)
     def process(self, task: RenderTask) -> None:
         """Executes the rendering pipeline for a single frame."""
+        first = task.first_frame
+        if first is not None:
+            if first.load == self.load_generation:
+                try:
+                    self._paint_first_frame(task, first)
+                except Exception:
+                    logger.exception("First frame failed, going on to the full render")
+            if first.load != self.load_generation:
+                self.finished.emit(None, {"abandoned": True})
+                return
         try:
             # The splash shares the file's source_hash but is the embedded JPEG, not the linear
             # decode, so isolate its cache identity and it cannot leak into the real render.
