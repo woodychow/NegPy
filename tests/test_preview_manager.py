@@ -641,5 +641,137 @@ def test_peek_linear_preview_hits_a_decode_load_linear_preview_cached() -> None:
     assert absent is None
 
 
+@pytest.mark.parametrize("orientation", [1, 2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("dtype", [np.uint16, np.float32])
+def test_fused_preview_downsample_matches_separate_orient_resize_and_caps_detect_preview(orientation: int, dtype: object) -> None:
+    """Fused oriented downsampling matches separate orient+resize_area to the bit and caps
+    vram-capped HQ `detect_preview` at `ir_detect_target`."""
+    import negpy_core
+    from negpy.features.retouch.logic import downsample_ir
+    from negpy.kernel.image.logic import apply_exif_orientation, uint16_to_float32
+
+    rng = np.random.default_rng(orientation * 10 + (1 if dtype is np.uint16 else 2))
+    if dtype is np.uint16:
+        raw_buf = rng.integers(0, 65536, size=(96, 144, 3), dtype=np.uint16)
+    else:
+        raw_buf = rng.random((96, 144, 3), dtype=np.float32)
+
+    ctx = NonStandardFileWrapper(uint16_to_float32(raw_buf), source_u16=raw_buf) if dtype is np.uint16 else NonStandardFileWrapper(raw_buf)
+    mgr = PreviewManager()
+    with (
+        patch("negpy.services.rendering.preview_manager.loader_factory") as lf,
+        patch("negpy.services.rendering.preview_manager.effective_max_texture_size", return_value=80),
+        patch("negpy.services.rendering.preview_manager.ir_detect_target", return_value=48),
+    ):
+        lf.get_loader.return_value = (ctx, {"color_space": "Adobe RGB", "orientation": orientation})
+        got, dims, meta = mgr.load_linear_preview("/fake/hq.tif", "Adobe RGB", full_resolution=True)
+
+    oriented = apply_exif_orientation(uint16_to_float32(raw_buf), orientation)
+    oh, ow = oriented.shape[:2]
+    assert dims == (oh, ow)
+    scale = 80 / max(oh, ow)
+    tw, th = int(ow * scale), int(oh * scale)
+    want_preview = negpy_core.resize_area(oriented, (tw, th))
+    np.testing.assert_array_equal(got, want_preview)
+
+    det = meta["detect_preview"]
+    assert det is not None
+    assert max(det.shape[:2]) == 48
+    want_det = downsample_ir(oriented, 48)
+    np.testing.assert_array_equal(det, want_det)
+
+
 def test_peek_linear_preview_without_a_hash_is_a_miss() -> None:
     assert PreviewManager().peek_linear_preview("/fake/path.tif", "Adobe RGB", use_camera_wb=True, file_hash=None) is None
+
+
+def test_preview_downsample_handles_sparse_tall_kernels_negative_zero_nan_and_extreme_shrinks() -> None:
+    import negpy_core
+
+    # Sparse 65x65 kernel (`kh = 65 > 64` while `cells = 3 <= 64`) must not panic and must match morphology_ex.
+    src = np.linspace(0.1, 0.9, 20 * 24 * 3, dtype=np.float32).reshape(20, 24, 3)
+    sparse65 = np.zeros((65, 65), dtype=np.uint8)
+    sparse65[0, 32] = 1
+    sparse65[32, 32] = 1
+    sparse65[64, 32] = 1
+    p_got, d_got = negpy_core.preview_downsample(src, (12, 10), (12, 10), sparse65, 1)
+    eroded = negpy_core.morphology_ex(src, negpy_core.MORPH_ERODE, sparse65)
+    np.testing.assert_array_equal(p_got, negpy_core.resize_area(src, (12, 10)))
+    np.testing.assert_array_equal(d_got, negpy_core.resize_area(eroded, (12, 10)))
+
+    # `-0.0` at row 1 must not reflect into row 0 under Border::Constant.
+    z = np.zeros((3, 3, 3), dtype=np.float32)
+    z[1, 0, 0] = np.float32(-0.0)
+    k3 = negpy_core.ellipse_kernel((3, 3))
+    _, dz = negpy_core.preview_downsample(z, (3, 3), (3, 3), k3, 1)
+    ez = negpy_core.morphology_ex(z, negpy_core.MORPH_ERODE, k3)
+    assert dz.tobytes() == ez.tobytes()
+
+    # `NaN` surrounded by finite taps must behave consistently across small (`k=3`) and large (`k=11`) kernels.
+    nan_img = np.full((12, 12, 3), 0.5, dtype=np.float32)
+    nan_img[5, 5, 0] = np.nan
+    for k in (3, 11):
+        kk = negpy_core.ellipse_kernel((k, k))
+        _, dn = negpy_core.preview_downsample(nan_img, (6, 6), (6, 6), kk, 1)
+        assert np.allclose(dn, 0.5)
+
+    # Extreme vertical downscale (`dh = 1` spanning >48 source rows) streams chunks with bit-exact parity.
+    tall = np.random.default_rng(99).random((40, 130, 3), dtype=np.float32)
+    k5 = negpy_core.ellipse_kernel((5, 5))
+    pt, dt = negpy_core.preview_downsample(tall, (20, 65), (10, 1), k5, 6)
+    tall_o6 = np.ascontiguousarray(np.rot90(tall, 3))
+    np.testing.assert_array_equal(pt, negpy_core.resize_area(tall_o6, (20, 65)))
+    np.testing.assert_array_equal(dt, negpy_core.resize_area(negpy_core.morphology_ex(tall_o6, negpy_core.MORPH_ERODE, k5), (10, 1)))
+
+    # Upscale / invalid orientation fails cleanly with ValueError before allocating huge arrays.
+    with pytest.raises(ValueError):
+        negpy_core.preview_downsample(src, (100_000, 100_000), (10, 10), None, 1)
+    with pytest.raises(ValueError):
+        negpy_core.preview_downsample(src, (10, 10), (10, 10), None, 9)
+
+
+def test_composite_previews_drop_single_frame_detect_preview() -> None:
+    from negpy.features.hdr.models import HdrConfig
+    from negpy.features.rgbscan.models import RgbScanConfig
+    from negpy.features.stitch.models import StitchConfig
+
+    rng = np.random.default_rng(123)
+    big_a = rng.random((120, 180, 3), dtype=np.float32)
+    big_b = rng.random((120, 180, 3), dtype=np.float32)
+    big_c = rng.random((120, 180, 3), dtype=np.float32)
+
+    mgr = PreviewManager()
+    by_path = {"/r.tif": big_a, "/g.tif": big_b, "/b.tif": big_c}
+    with (
+        patch("negpy.services.rendering.preview_manager.loader_factory") as lf,
+        patch("negpy.services.rendering.preview_manager.APP_CONFIG", SimpleNamespace(preview_render_size=60, max_texture_size=None)),
+    ):
+        lf.get_loader.side_effect = lambda p, **kw: (NonStandardFileWrapper(by_path[p]), {"color_space": "Adobe RGB"})
+
+        _, _, rgb_meta = mgr.load_linear_preview_rgb(
+            "/r.tif",
+            RgbScanConfig(enabled=True, green_path="/g.tif", blue_path="/b.tif", align=False),
+            color_space="Adobe RGB",
+        )
+        assert rgb_meta["detect_preview"] is None
+
+        _, _, hdr_meta = mgr.load_linear_preview_hdr(
+            "/r.tif",
+            HdrConfig(hdr_enabled=True, hdr_paths=("/g.tif",), hdr_ratios=(1.0, 2.0), hdr_align=False),
+            color_space="Adobe RGB",
+        )
+        assert hdr_meta["detect_preview"] is None
+
+        ident = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+        _, _, stitch_meta = mgr.load_linear_preview_stitch(
+            "/r.tif",
+            StitchConfig(
+                stitch_enabled=True,
+                stitch_paths=("/g.tif",),
+                stitch_transforms=(ident, ident),
+                stitch_canvas=(180, 120),
+                stitch_sizes=((180, 120), (180, 120)),
+            ),
+            color_space="Adobe RGB",
+        )
+        assert stitch_meta["detect_preview"] is None

@@ -147,6 +147,117 @@ class TestSettleOnlyWorkIsSkipped(unittest.TestCase):
         AppController._on_metrics_updated(stub, {"interactive": True, "log_bounds": object(), "source_hash": "h1"})
         stub.session.update_config.assert_not_called()
 
+    def test_interactive_proxies_build_lazily_and_only_for_active_planes(self):
+        from negpy.desktop.controller import AppController
+
+        rng = np.random.default_rng(7)
+        raw = rng.random((2000, 3000, 3), dtype=np.float32)
+        detect = rng.random((1200, 1800, 3), dtype=np.float32)
+        ir = rng.random((2000, 3000), dtype=np.float32)
+
+        stub = SimpleNamespace(
+            state=SimpleNamespace(
+                preview_raw=raw,
+                preview_proxy=None,
+                preview_ir=ir,
+                preview_ir_proxy=None,
+                preview_detect=detect,
+                preview_detect_proxy=None,
+            ),
+            _proxy_raw_src=None,
+            _proxy_ir_src=None,
+            _proxy_detect_src=None,
+        )
+
+        # Plain interactive drag without dust removal or IR repair skips both auxiliary proxies.
+        proxy = AppController._ensure_interactive_proxy(stub, needs_ir=False, needs_detect=False)
+        self.assertIsNotNone(proxy)
+        self.assertIsNone(stub.state.preview_ir_proxy)
+        self.assertIsNone(stub.state.preview_detect_proxy)
+
+        # Enabling dust detection materializes `preview_detect_proxy` while reusing `preview_proxy`.
+        same_proxy = AppController._ensure_interactive_proxy(stub, needs_ir=False, needs_detect=True)
+        self.assertIs(same_proxy, proxy)
+        self.assertIsNotNone(stub.state.preview_detect_proxy)
+        self.assertEqual(stub.state.preview_detect_proxy.shape[:2], proxy.shape[:2])
+        self.assertIsNone(stub.state.preview_ir_proxy)
+
+        # Enabling IR dust repair materializes `preview_ir_proxy` on demand.
+        AppController._ensure_interactive_proxy(stub, needs_ir=True, needs_detect=True)
+        self.assertIsNotNone(stub.state.preview_ir_proxy)
+        self.assertEqual(stub.state.preview_ir_proxy.shape[:2], proxy.shape[:2])
+
+        # Clearing `preview_ir` drops `preview_ir_proxy` on the next ensure call instead of keeping stale data.
+        stub.state.preview_ir = None
+        AppController._ensure_interactive_proxy(stub, needs_ir=True, needs_detect=True)
+        self.assertIsNone(stub.state.preview_ir_proxy)
+
+        # Session reset clears all cached proxy references.
+        AppController._clear_interactive_proxies(stub)
+        self.assertIsNone(stub.state.preview_proxy)
+        self.assertIsNone(stub.state.preview_detect_proxy)
+        self.assertIsNone(stub._proxy_raw_src)
+        self.assertIsNone(stub._proxy_detect_src)
+
+    def test_uncapped_hq_interactive_drag_min_pools_from_raw_without_poisoning_settled_render(self):
+        from dataclasses import replace
+
+        from negpy.desktop.controller import AppController
+        from negpy.domain.models import WorkspaceConfig
+        from negpy.features.retouch.models import RetouchConfig
+        from negpy.services.rendering.image_processor import ImageProcessor
+
+        # 1600x2400 uncapped HQ buffer (`preview_detect=None`) with 2px dust specks: its settled
+        # detection grid (`ir_detect_target(2400, 1600) == 1600`) has the exact same shape as `preview_proxy`.
+        rng = np.random.default_rng(19)
+        raw = np.clip(rng.normal(0.55, 0.015, (1600, 2400, 3)), 0.05, 0.95).astype(np.float32)
+        for y in range(200, 1400, 150):
+            for x in range(300, 2100, 200):
+                raw[y : y + 2, x : x + 2] = 0.04
+
+        stub = SimpleNamespace(
+            state=SimpleNamespace(
+                preview_raw=raw,
+                preview_proxy=None,
+                preview_ir=None,
+                preview_ir_proxy=None,
+                preview_detect=None,
+                preview_detect_proxy=None,
+            ),
+            _proxy_raw_src=None,
+            _proxy_ir_src=None,
+            _proxy_detect_src=None,
+        )
+        proxy = AppController._ensure_interactive_proxy(stub, needs_ir=False, needs_detect=True)
+        self.assertIsNotNone(proxy)
+        self.assertIsNotNone(stub.state.preview_detect_proxy)
+
+        cfg = replace(WorkspaceConfig(), retouch=RetouchConfig(dust_remove=True, dust_threshold=0.5))
+        baseline_proc = ImageProcessor(use_gpu=False)
+        want_score, _ = baseline_proc._detect_luma(cfg, raw, "scan1", detect_buffer=None)
+        self.assertIsNotNone(want_score)
+        want_specks = int((want_score < 1.0).sum())
+        self.assertGreater(want_specks, 50)
+
+        # Drag render first, then settled full-res render on the same ImageProcessor instance.
+        proc = ImageProcessor(use_gpu=False)
+        drag_score, _ = proc._detect_luma(cfg, proxy, "scan1", detect_buffer=stub.state.preview_detect_proxy)
+        settled_score, _ = proc._detect_luma(cfg, raw, "scan1", detect_buffer=None)
+        self.assertIsNotNone(drag_score)
+        self.assertIsNotNone(settled_score)
+        np.testing.assert_array_equal(settled_score, want_score)
+
+    def test_chart_fit_source_short_circuits_diptych_before_building_proxy(self):
+        from negpy.desktop.controller import AppController
+
+        stub = SimpleNamespace(
+            state=SimpleNamespace(preview_raw=np.zeros((2000, 3000, 3), dtype=np.float32)),
+            active_diptych=lambda: ({"path": "/a.dng"}, (object(), object())),
+            _ensure_interactive_proxy=MagicMock(),
+        )
+        self.assertIsNone(AppController.chart_fit_source(stub))
+        stub._ensure_interactive_proxy.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

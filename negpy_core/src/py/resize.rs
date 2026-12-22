@@ -1,8 +1,30 @@
-use numpy::{IntoPyArray, PyArrayDyn, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
-use pyo3::exceptions::PyValueError;
+use numpy::{
+    PyArray3, PyArrayDyn, PyArrayMethods, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn,
+    PyUntypedArrayMethods,
+};
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::resize;
+
+fn empty_f32<'py>(py: Python<'py>, shape: &[usize]) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+    Ok(py
+        .import("numpy")?
+        .getattr("empty")?
+        .call1((shape.to_vec(), "float32"))?
+        .cast_into::<PyArrayDyn<f32>>()?)
+}
+
+fn empty3_f32<'py>(
+    py: Python<'py>,
+    shape: (usize, usize, usize),
+) -> PyResult<Bound<'py, PyArray3<f32>>> {
+    Ok(py
+        .import("numpy")?
+        .getattr("empty")?
+        .call1((shape, "float32"))?
+        .cast_into::<PyArray3<f32>>()?)
+}
 
 /// `cv2.resize(src, dsize, interpolation=cv2.INTER_AREA)` of a contiguous float32 image.
 #[pyfunction]
@@ -25,20 +47,136 @@ fn resize_area<'py>(
         .as_slice()
         .map_err(|_| PyValueError::new_err("resize_area needs a contiguous array"))?;
     let (dw, dh) = dsize;
-    let out = super::detach(py, data.len(), || {
-        resize::resize_area(data, h, w, cn, dh, dw)
-    })
-    .ok_or_else(|| {
-        PyValueError::new_err("resize_area does not cover a 2x2 two-channel downscale")
-    })?;
+    if h == 0 || w == 0 || cn == 0 || dh == 0 || dw == 0 {
+        return Err(PyValueError::new_err(
+            "resize_area needs a non-empty image and size",
+        ));
+    }
+    if !resize::area_supported(h, w, cn, dh, dw) {
+        return Err(PyValueError::new_err(
+            "resize_area does not cover a 2x2 two-channel downscale",
+        ));
+    }
     let dims: Vec<usize> = if shape.len() == 2 {
         vec![dh, dw]
     } else {
         vec![dh, dw, cn]
     };
-    let arr = numpy::ndarray::ArrayD::from_shape_vec(dims, out)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    Ok(arr.into_pyarray(py))
+    let out = empty_f32(py, &dims)?;
+    {
+        let mut rw = out.readwrite();
+        let dst = rw
+            .as_slice_mut()
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        super::detach(py, data.len().max(dst.len()), || {
+            resize::resize_area_into(data, h, w, cn, dh, dw, dst)
+        })
+        .ok_or_else(|| {
+            PyValueError::new_err("resize_area does not cover a 2x2 two-channel downscale")
+        })?;
+    }
+    Ok(out)
+}
+
+type F32Pair<'py> = (Bound<'py, PyArray3<f32>>, Bound<'py, PyArray3<f32>>);
+
+/// Fused single-pass preview downsampler: `(preview_raw, detect_preview)` in float32 from an
+/// unoriented contiguous `HxWx3` `float32` or `uint16` buffer.
+#[pyfunction]
+#[pyo3(signature = (src, preview_dsize, detect_dsize, detect_kernel=None, orientation=1))]
+fn preview_downsample<'py>(
+    py: Python<'py>,
+    src: &Bound<'py, PyAny>,
+    preview_dsize: (usize, usize),
+    detect_dsize: (usize, usize),
+    detect_kernel: Option<PyReadonlyArray2<'py, u8>>,
+    orientation: u8,
+) -> PyResult<F32Pair<'py>> {
+    fn run<'py, S: numpy::Element + resize::PreviewSample>(
+        py: Python<'py>,
+        arr: PyReadonlyArray3<'py, S>,
+        (pw, ph): (usize, usize),
+        (dw, dh): (usize, usize),
+        kopt: Option<(&[u8], usize)>,
+        orientation: u8,
+    ) -> PyResult<F32Pair<'py>> {
+        let (raw_h, raw_w, cn) = arr.as_array().dim();
+        if cn != 3 {
+            return Err(PyValueError::new_err(
+                "preview_downsample needs an HxWx3 source",
+            ));
+        }
+        let k_cells =
+            resize::preview_supported((raw_h, raw_w), orientation, (pw, ph), (dw, dh), kopt)
+                .ok_or_else(|| {
+                    PyValueError::new_err(
+                        "preview_downsample received invalid dimensions or kernel",
+                    )
+                })?;
+        let data = arr
+            .as_slice()
+            .map_err(|_| PyValueError::new_err("preview_downsample needs a contiguous source"))?;
+        let p_arr = empty3_f32(py, (ph, pw, 3))?;
+        let d_arr = empty3_f32(py, (dh, dw, 3))?;
+        {
+            let mut p_rw = p_arr.readwrite();
+            let mut d_rw = d_arr.readwrite();
+            let p_dst = p_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let d_dst = d_rw
+                .as_slice_mut()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
+            let work = data
+                .len()
+                .saturating_mul(k_cells)
+                .max(p_dst.len().saturating_add(d_dst.len()));
+            super::detach(py, work, || {
+                resize::preview_downsample(
+                    data,
+                    (raw_h, raw_w),
+                    orientation,
+                    (pw, ph),
+                    (dw, dh),
+                    kopt,
+                    p_dst,
+                    d_dst,
+                )
+            })
+            .ok_or_else(|| {
+                PyValueError::new_err("preview_downsample received invalid dimensions or kernel")
+            })?;
+        }
+        Ok((p_arr, d_arr))
+    }
+
+    let kopt = match &detect_kernel {
+        Some(k) => {
+            let [kh, kw] = k.shape()[..] else {
+                return Err(PyValueError::new_err("detect_kernel must be 2-D"));
+            };
+            if kh != kw || kh == 0 || kh % 2 == 0 {
+                return Err(PyValueError::new_err(
+                    "detect_kernel must be an odd square matrix",
+                ));
+            }
+            let mask = k
+                .as_slice()
+                .map_err(|_| PyValueError::new_err("detect_kernel must be contiguous"))?;
+            Some((mask, kh))
+        }
+        None => None,
+    };
+
+    if let Ok(a) = src.extract::<PyReadonlyArray3<'py, f32>>() {
+        run::<f32>(py, a, preview_dsize, detect_dsize, kopt, orientation)
+    } else if let Ok(a) = src.extract::<PyReadonlyArray3<'py, u16>>() {
+        run::<u16>(py, a, preview_dsize, detect_dsize, kopt, orientation)
+    } else {
+        Err(PyTypeError::new_err(
+            "preview_downsample needs a float32 or uint16 HxWx3 array",
+        ))
+    }
 }
 
 /// `cv2.resize(src, dsize, interpolation=cv2.INTER_LINEAR)` of a contiguous float32 image, as
@@ -231,7 +369,7 @@ fn resize_u8<'py>(
         let dst = rw
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        super::detach(py, dst.len(), || {
+        super::detach(py, data.len().max(dst.len()), || {
             if cubic {
                 resize::resize_cubic_u8(data, (h, w, cn), (dh, dw), dst)
             } else {
@@ -330,7 +468,7 @@ fn area_rows_into(
     let d = dst
         .as_slice_mut()
         .map_err(|_| PyValueError::new_err("needs a contiguous dst"))?;
-    super::detach(py, d.len(), || {
+    super::detach(py, s.len().max(d.len()), || {
         resize::area_rows(s, len, source_top, top, scale_y, full_h, d)
     });
     Ok(())
@@ -419,5 +557,6 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(expand_plane, m)?)?;
     m.add_function(wrap_pyfunction!(resize_nearest, m)?)?;
     m.add_function(wrap_pyfunction!(resize_area, m)?)?;
+    m.add_function(wrap_pyfunction!(preview_downsample, m)?)?;
     m.add_function(wrap_pyfunction!(resize_linear, m)?)
 }

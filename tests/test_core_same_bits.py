@@ -177,6 +177,15 @@ _CASES = {
     "uv_grid_fine_rotation": lambda: negpy_core.affine_uv_grid(
         301, 457, np.array([[0.998, 0.047, -10.5], [-0.047, 0.998, 11.25]]), (0.0, 1.0), (0.0021, -0.0001), (0.0003, -0.0033)
     ),
+    "orient_90": lambda: negpy_core.orient((_IMG3 * 65535).astype(np.uint16).view(np.uint8).reshape(97, 131, 6), 6),
+    "preview_downsample": lambda: np.concatenate(
+        [
+            a.ravel()
+            for a in negpy_core.preview_downsample(
+                (_IMG3 * 65535).astype(np.uint16), (47, 65), (31, 43), negpy_core.ellipse_kernel((5, 5)), 6
+            )
+        ]
+    ),
 }
 
 _HASHES = {
@@ -234,6 +243,8 @@ _HASHES = {
     "remap_nearest": "16ebb2a1c29640f25e4a490f6edd8817d8dc1f652b6aa001f72aa2ca34d33ac0",
     "uv_grid_fine_rotation": "9a648b4385ec386b2d190169b4ee3619d9b9ac54f8bb7cf4903f7f94b99fa762",
     "remap_radial": "a23f3b21f15cb5d9db26cc532ec920dc8b194d73515a786d9febc93ae17370e0",
+    "orient_90": "acfe22004d96832ac04daa611ca6a14dacb386dafb9c68b6a157494fd9e28d13",
+    "preview_downsample": "a2e6cd8ac35c801e456688c5036641fa08e2af398e591a42cf825b19ab4d79a4",
 }
 
 

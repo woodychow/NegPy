@@ -455,6 +455,253 @@ pub fn morphology_mask<T: Pixel>(
     Some(())
 }
 
+/// Precomputed horizontal runs and border map for streaming row-by-row float32 erosion.
+pub(crate) struct ErodeRowPlan {
+    w: usize,
+    cn: usize,
+    kh: usize,
+    ax: usize,
+    ay: usize,
+    left: usize,
+    right: usize,
+    border: Border,
+    unique_runs: Vec<(usize, usize)>,
+    row_runs: Vec<(usize, usize)>,
+    taps: Vec<(usize, usize)>,
+    xmap: Vec<Option<usize>>,
+}
+
+#[derive(Default)]
+struct CachedRun {
+    tag: (usize, usize),
+    data: Vec<f32>,
+}
+
+/// Per-worker scratch buffers and horizontal run cache for `ErodeRowPlan::erode_row`.
+#[derive(Default)]
+pub(crate) struct ErodeRowScratch {
+    padded_sy: Option<usize>,
+    padded: Vec<f32>,
+    cur: Vec<f32>,
+    tmp: Vec<f32>,
+    cache_ring: usize,
+    run_cache: Vec<CachedRun>,
+}
+
+impl ErodeRowScratch {
+    pub(crate) fn reset_band(&mut self) {
+        self.padded_sy = None;
+        for slot in &mut self.run_cache {
+            slot.tag = (usize::MAX, usize::MAX);
+        }
+    }
+}
+
+impl ErodeRowPlan {
+    pub(crate) fn new(w: usize, cn: usize, kernel: Kernel<'_>, border: Border) -> Option<Self> {
+        let (mask, kw, kh) = (kernel.mask, kernel.w, kernel.h);
+        if w == 0 || cn == 0 || kw == 0 || kh == 0 || mask.len() != kw * kh {
+            return None;
+        }
+        let (ax, ay) = (kw / 2, kh / 2);
+        let mut runs = Vec::new();
+        let mut unique_runs: Vec<(usize, usize)> = Vec::new();
+        let mut row_runs: Vec<(usize, usize)> = Vec::new();
+        for j in 0..kh {
+            let mut x = 0;
+            while x < kw {
+                if mask[j * kw + x] != 0 {
+                    let start = x;
+                    while x < kw && mask[j * kw + x] != 0 {
+                        x += 1;
+                    }
+                    let len = x - start;
+                    runs.push((j, start, len));
+                    let uidx = unique_runs
+                        .iter()
+                        .position(|&r| r == (start, len))
+                        .unwrap_or_else(|| {
+                            unique_runs.push((start, len));
+                            unique_runs.len() - 1
+                        });
+                    row_runs.push((j, uidx));
+                } else {
+                    x += 1;
+                }
+            }
+        }
+        let cells: usize = runs.iter().map(|r| r.2).sum();
+        let taps = if cells <= 64 && kh <= 64 {
+            runs.iter()
+                .flat_map(|&(j, start, len)| (start..start + len).map(move |x| (j, x)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let xmap = (0..w + kw - 1)
+            .map(|px| border_interpolate(px as isize - ax as isize, w, border))
+            .collect();
+        let left = ax.min(w);
+        let right = (kw - 1 - ax).min(w - left);
+        Some(Self {
+            w,
+            cn,
+            kh,
+            ax,
+            ay,
+            left,
+            right,
+            border,
+            unique_runs,
+            row_runs,
+            taps,
+            xmap,
+        })
+    }
+
+    pub(crate) fn kernel_height(&self) -> usize {
+        self.kh
+    }
+
+    /// Inclusive `[sy_min, sy_max]` source row interval touched when eroding rows `y0..y1`.
+    pub(crate) fn source_span(&self, y0: usize, y1: usize, h: usize) -> Option<(usize, usize)> {
+        if y0 >= y1 || h == 0 {
+            return None;
+        }
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for y in y0..y1 {
+            for j in 0..self.kh {
+                if let Some(sy) =
+                    border_interpolate((y + j) as isize - self.ay as isize, h, self.border)
+                {
+                    lo = lo.min(sy);
+                    hi = hi.max(sy);
+                }
+            }
+        }
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    /// Erodes row `y` of an `(h, w, cn)` float32 image into `out` (`w * cn` elements).
+    pub(crate) fn erode_row<'a>(
+        &self,
+        y: usize,
+        h: usize,
+        row_at: impl Fn(usize) -> &'a [f32],
+        scratch: &mut ErodeRowScratch,
+        out: &mut [f32],
+    ) {
+        let (w, cn) = (self.w, self.cn);
+        let n = w * cn;
+        let identity = f32::INFINITY;
+        out.fill(identity);
+        if self.row_runs.is_empty() {
+            return;
+        }
+        if !self.taps.is_empty() {
+            let mut rows = [None; 64];
+            for (j, slot) in rows[..self.kh].iter_mut().enumerate() {
+                *slot = border_interpolate((y + j) as isize - self.ay as isize, h, self.border);
+            }
+            let inner = self.left * cn..n - self.right * cn;
+            if inner.start < inner.end {
+                let mut lines: [&[f32]; 64] = [&[]; 64];
+                let mut n_lines = 0;
+                for &(j, x) in &self.taps {
+                    if let Some(sy) = rows[j] {
+                        let row = row_at(sy);
+                        let at = inner.start + x * cn - self.ax * cn;
+                        lines[n_lines] = &row[at..at + inner.len()];
+                        n_lines += 1;
+                    }
+                }
+                taps_into::<f32, true>(&mut out[inner], &lines[..n_lines]);
+            }
+            for px in (0..self.left).chain(w - self.right..w) {
+                for &(j, x) in &self.taps {
+                    let (Some(sy), Some(sx)) = (rows[j], self.xmap[px + x]) else {
+                        continue;
+                    };
+                    let row = row_at(sy);
+                    for c in 0..cn {
+                        let o = &mut out[px * cn + c];
+                        *o = pick::<f32, true>(*o, row[sx * cn + c]);
+                    }
+                }
+            }
+            return;
+        }
+
+        let pw = self.xmap.len() * cn;
+        let n_unique = self.unique_runs.len();
+        let ring = self.kh.clamp(1, 16);
+        let total_slots = ring * n_unique;
+        if scratch.cache_ring != ring || scratch.run_cache.len() != total_slots {
+            scratch.cache_ring = ring;
+            scratch.run_cache.clear();
+            scratch.run_cache.resize_with(total_slots, || CachedRun {
+                tag: (usize::MAX, usize::MAX),
+                data: Vec::new(),
+            });
+        }
+
+        for &(j, uidx) in &self.row_runs {
+            let Some(sy) = border_interpolate((y + j) as isize - self.ay as isize, h, self.border)
+            else {
+                continue;
+            };
+            let slot_idx = (sy % ring) * n_unique + uidx;
+            if scratch.run_cache[slot_idx].tag != (sy, uidx) {
+                if scratch.padded_sy != Some(sy) {
+                    let row = row_at(sy);
+                    scratch.padded.clear();
+                    scratch.padded.resize(pw, identity);
+                    for (d, &v) in scratch.padded[self.ax * cn..self.ax * cn + n]
+                        .iter_mut()
+                        .zip(row)
+                    {
+                        *d = if v.is_nan() { identity } else { v };
+                    }
+                    for px in (0..self.ax).chain(self.ax + w..self.xmap.len()) {
+                        if let Some(sx) = self.xmap[px] {
+                            let src_px = &row[sx * cn..(sx + 1) * cn];
+                            for (d, &v) in scratch.padded[px * cn..(px + 1) * cn]
+                                .iter_mut()
+                                .zip(src_px)
+                            {
+                                *d = if v.is_nan() { identity } else { v };
+                            }
+                        }
+                    }
+                    scratch.padded_sy = Some(sy);
+                }
+                let (start, len) = self.unique_runs[uidx];
+                let slot = &mut scratch.run_cache[slot_idx];
+                slot.data.resize(n, identity);
+                if len == 1 {
+                    slot.data
+                        .copy_from_slice(&scratch.padded[start * cn..start * cn + n]);
+                } else {
+                    scratch.cur.clear();
+                    scratch.cur.extend_from_slice(
+                        &scratch.padded[start * cn..start * cn + n + (len - 1) * cn],
+                    );
+                    window::<f32, true>(
+                        &mut scratch.cur,
+                        &mut scratch.tmp,
+                        &mut slot.data,
+                        len,
+                        cn,
+                    );
+                }
+                slot.tag = (sy, uidx);
+            }
+            let cached = &scratch.run_cache[slot_idx].data;
+            extreme_into::<f32, true>(out, cached);
+        }
+    }
+}
+
 /// `cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (w, h))`: `h` rows of `w` cells.
 pub fn ellipse_kernel(w: usize, h: usize) -> Vec<u8> {
     let (r, c) = ((h / 2) as i64, (w / 2) as i64);

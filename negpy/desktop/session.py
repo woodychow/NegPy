@@ -2900,8 +2900,11 @@ class DesktopSessionManager(QObject):
         self.state.current_file_hash = None
         self._preview_history = None
         self.state.preview_raw = None
+        self.state.preview_proxy = None
         self.state.preview_ir = None
+        self.state.preview_ir_proxy = None
         self.state.preview_detect = None
+        self.state.preview_detect_proxy = None
         self.state.preview_embedded = None
         self.state.peek_frame = None
         self.state.export_view = None

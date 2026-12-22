@@ -997,6 +997,9 @@ class AppController(QObject):
         self._pending_cursor_ny: Optional[float] = None
         self._prefetch_gen = 0
         self._decoded_source_token: Optional[str] = None
+        self._proxy_raw_src: Optional[Any] = None
+        self._proxy_ir_src: Optional[Any] = None
+        self._proxy_detect_src: Optional[Any] = None
         self._previewed_meter_cards: set[str] = set()  # cards a slider tick moved a meter input on
         #: The texture the canvas is displaying, kept alive across back-to-back reloads.
         self._spared_texture: Optional[GPUTexture] = None
@@ -1330,6 +1333,7 @@ class AppController(QObject):
         self.session.frame_previews_ending.connect(self._previewed_meter_cards.clear)
         self.session.session_emptied.connect(self._render_memo.clear)
         self.session.session_emptied.connect(self._strip_memo.clear)
+        self.session.session_emptied.connect(self._clear_interactive_proxies)
         self.session.file_selected.connect(self._on_file_selected_load)
         self.session.state_changed.connect(self.config_updated.emit)
         self.session.state_changed.connect(self._render_if_state_moved)
@@ -3294,6 +3298,7 @@ class AppController(QObject):
         self.state.preview_raw = None
         self.state.preview_ir = None
         self.state.preview_detect = None
+        self._clear_interactive_proxies()
         self.state.preview_embedded = None
         self.state.peek_frame = None
         self.state.export_view = None
@@ -3497,11 +3502,9 @@ class AppController(QObject):
         self.state.preview_lens_path = file_path
         self.state.preview_lens_token = decoded_lens_token
         self._decoded_source_token = source_token(self.state.config)
-        self.state.preview_proxy = _interactive_proxy(raw)
         self.state.preview_ir = ir_preview
-        self.state.preview_ir_proxy = _interactive_ir_proxy(ir_preview, self.state.preview_proxy)
         self.state.preview_detect = detect_preview
-        self.state.preview_detect_proxy = _interactive_ir_proxy(detect_preview, self.state.preview_proxy)
+        self._clear_interactive_proxies()
         self.state.has_ir = ir_preview is not None
         if not self.state.has_ir and self.state.dust_overlay_mode == "ir":
             self.state.dust_overlay_mode = "off"
@@ -8459,11 +8462,57 @@ class AppController(QObject):
             cam_xyz = wb_only_cam_xyz(cam_xyz)
         return cam_xyz, self.state.preview_camera_wb
 
+    def _clear_interactive_proxies(self) -> None:
+        self.state.preview_proxy = None
+        self.state.preview_ir_proxy = None
+        self.state.preview_detect_proxy = None
+        self._proxy_raw_src = None
+        self._proxy_ir_src = None
+        self._proxy_detect_src = None
+
+    def _ensure_interactive_proxy(self, needs_ir: bool = False, needs_detect: bool = False) -> Optional[Any]:
+        """Materialize `preview_proxy` (and its IR / detection twins when active) on first interactive demand."""
+        raw = self.state.preview_raw
+        if raw is None:
+            self.state.preview_proxy = None
+            self.state.preview_ir_proxy = None
+            self.state.preview_detect_proxy = None
+            self._proxy_raw_src = None
+            self._proxy_ir_src = None
+            self._proxy_detect_src = None
+            return None
+        if getattr(self, "_proxy_raw_src", None) is not raw:
+            self.state.preview_proxy = _interactive_proxy(raw)
+            self.state.preview_ir_proxy = None
+            self.state.preview_detect_proxy = None
+            self._proxy_raw_src = raw
+            self._proxy_ir_src = None
+            self._proxy_detect_src = None
+        proxy = self.state.preview_proxy
+        if proxy is None:
+            return None
+        ir_src = self.state.preview_ir
+        if ir_src is None:
+            self.state.preview_ir_proxy = None
+            self._proxy_ir_src = None
+        elif needs_ir and getattr(self, "_proxy_ir_src", None) is not ir_src:
+            self.state.preview_ir_proxy = _interactive_ir_proxy(ir_src, proxy)
+            self._proxy_ir_src = ir_src
+        # Non-VRAM-capped HQ loads carry `preview_detect=None` because `raw` itself is full-res;
+        # min-pool from `raw` so interactive drags keep sub-pixel defects and never poison the
+        # resolution-independent detection cache with an area-averaged plane.
+        det_src = self.state.preview_detect if self.state.preview_detect is not None else raw
+        if needs_detect and getattr(self, "_proxy_detect_src", None) is not det_src:
+            self.state.preview_detect_proxy = _interactive_ir_proxy(det_src, proxy)
+            self._proxy_detect_src = det_src
+        return proxy
+
     def chart_fit_source(self) -> Optional[ChartSource]:
         """The open frame as the preview renders it, for Measure from Chart; None with no frame or on a diptych."""
-        raw = self.state.preview_proxy if self.state.preview_proxy is not None else self.state.preview_raw
-        if raw is None or self.active_diptych() is not None:
+        if self.state.preview_raw is None or self.active_diptych() is not None:
             return None
+        proxy = self._ensure_interactive_proxy()
+        raw = proxy if proxy is not None else self.state.preview_raw
         cam_xyz, camera_wb = self._effective_cam_xyz()
         return ChartSource(
             buffer=raw,
@@ -8702,14 +8751,21 @@ class AppController(QObject):
         # capture wants no metrics but full resolution: it is painted beside the edit, and a
         # proxy would show softer pixels on one side of the divider.
         interactive = not readback_metrics and not compare_capture
+        eff_cfg = config_override if config_override is not None else self.state.config
+        dip = self.active_diptych()
         ir_buffer = self.state.preview_ir
         detect_buffer = self.state.preview_detect
         crop_preview_full = self.state.active_tool in UNCROPPED_PREVIEW_TOOLS
-        if (interactive or crop_preview_full) and self.state.preview_proxy is not None:
-            preview_raw = self.state.preview_proxy
-            # The IR and detection planes must follow the image they are read against.
-            ir_buffer = self.state.preview_ir_proxy
-            detect_buffer = self.state.preview_detect_proxy
+        if interactive or crop_preview_full:
+            ret_configs = (dip[1][0].retouch, dip[1][1].retouch) if dip is not None else (eff_cfg.retouch,)
+            needs_ir = bool(self.state.preview_ir is not None and any(r.ir_dust_remove for r in ret_configs))
+            needs_detect = bool(any(r.dust_remove or r.manual_heal_strokes or r.manual_dust_spots for r in ret_configs))
+            proxy = self._ensure_interactive_proxy(needs_ir=needs_ir, needs_detect=needs_detect)
+            if proxy is not None:
+                preview_raw = proxy
+                # The IR and detection planes must follow the image they are read against.
+                ir_buffer = self.state.preview_ir_proxy if needs_ir else None
+                detect_buffer = self.state.preview_detect_proxy if needs_detect else None
 
         target_size = float(APP_CONFIG.preview_render_size)
         if self.state.hq_preview:
@@ -8723,11 +8779,10 @@ class AppController(QObject):
             memo_key = self._render_memo_key()
         self._expected_render_key = memo_key
 
-        dip = self.active_diptych()
         cam_xyz, camera_wb = self._effective_cam_xyz()
         task = RenderTask(
             buffer=preview_raw,
-            config=config_override if config_override is not None else self.state.config,
+            config=eff_cfg,
             config_override=config_override is not None,
             source_hash=self.state.current_file_hash or "preview",
             preview_size=target_size,

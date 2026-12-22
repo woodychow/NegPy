@@ -1026,27 +1026,51 @@ def apply_hair_inpaint(
     masks = [hm for hm in hair_masks if hm is not None]
     if not masks:
         return img
-    factor = max(1.0, h / masks[0].shape[0], w / masks[0].shape[1])
-    if dilate_px is None:
-        # A detection-scale mask knows its boundary only to the upsample factor, so the
-        # dilate tracks it. At 1:1 that is _HAIR_DILATE_PX, the PSF skirt alone.
-        dilate_px = max(_HAIR_DILATE_PX, round(factor))
-    m = np.zeros((h, w), dtype=np.uint8)
-    for hm in masks:
-        r = hm if hm.shape[:2] == (h, w) else negpy_core.resize_linear(np.ascontiguousarray(hm, dtype=np.float32), (w, h))
-        m |= (np.asarray(r) > 0.5).astype(np.uint8)
-    if not m.any():
-        return img
-    if dilate_px > 0:
-        k = negpy_core.ellipse_kernel((2 * dilate_px + 1, 2 * dilate_px + 1))
-        m = negpy_core.morphology_ex(m, negpy_core.MORPH_DILATE, k)
+    factor = max(1.0, *(max(h / hm.shape[0], w / hm.shape[1]) for hm in masks))
+    if dilate_px is not None:
+        m = np.zeros((h, w), dtype=np.uint8)
+        for hm in masks:
+            r = hm if hm.shape[:2] == (h, w) else negpy_core.resize_linear(np.ascontiguousarray(hm, dtype=np.float32), (w, h))
+            m |= (np.asarray(r) > 0.5).astype(np.uint8)
+        if not m.any():
+            return img
+        if dilate_px > 0:
+            k = negpy_core.ellipse_kernel((2 * dilate_px + 1, 2 * dilate_px + 1))
+            m = negpy_core.morphology_ex(m, negpy_core.MORPH_DILATE, k)
+        eff_dilate = dilate_px
+    else:
+        # Each detection-scale mask knows its boundary only to its own upsample factor; dilating
+        # per factor (distributive over union on same-scale masks) prevents a full-scale routed
+        # mask from under-dilating a coarser detection-grid hair mask.
+        by_dilate: dict[int, np.ndarray] = {}
+        for hm in masks:
+            hm_factor = max(1.0, h / hm.shape[0], w / hm.shape[1])
+            d = max(_HAIR_DILATE_PX, round(hm_factor))
+            r = hm if hm.shape[:2] == (h, w) else negpy_core.resize_linear(np.ascontiguousarray(hm, dtype=np.float32), (w, h))
+            acc = by_dilate.get(d)
+            bits = (np.asarray(r) > 0.5).astype(np.uint8)
+            if acc is None:
+                by_dilate[d] = bits
+            else:
+                acc |= bits
+        m = np.zeros((h, w), dtype=np.uint8)
+        for d, group in by_dilate.items():
+            if not group.any():
+                continue
+            if d > 0:
+                k = negpy_core.ellipse_kernel((2 * d + 1, 2 * d + 1))
+                group = negpy_core.morphology_ex(group, negpy_core.MORPH_DILATE, k)
+            m |= group
+        if not m.any():
+            return img
+        eff_dilate = max(by_dilate)
     src = np.ascontiguousarray(img, dtype=np.float32)
     # Each component fills in its padded box, tiled with a halo; a neighbour reaching into the
     # box stays unknown, or it becomes clone source and its dust is filled back in.
     out = negpy_core.hair_fill(
         src,
         m,
-        (float(radius), dilate_px, _HAIR_INPAINT_PAD, _HAIR_TILE_PX, _HAIR_TILE_HALO, _HAIR_RANGE_SAMPLE_PX, _HAIR_INPAINT_GAMMA),
+        (float(radius), eff_dilate, _HAIR_INPAINT_PAD, _HAIR_TILE_PX, _HAIR_TILE_HALO, _HAIR_RANGE_SAMPLE_PX, _HAIR_INPAINT_GAMMA),
     )
     # Navier-Stokes propagates a smooth field, so the fill lands grainless. See
     # apply_score_repair, which fills the same kind of hole by a different route.
