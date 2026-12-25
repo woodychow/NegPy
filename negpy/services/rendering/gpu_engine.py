@@ -4,7 +4,7 @@ import os
 import struct
 import time
 from collections import deque
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 import negpy_core
@@ -115,6 +115,7 @@ from negpy.features.process.fade import (
     with_fade_white,
 )
 from negpy.features.exposure.bw_filter import collapse_weights, plane_weights, printed_exposure, printed_local
+from negpy.features.process.capture_color import is_source_profile
 from negpy.features.process.models import FADE_METER_FIELDS, FADE_RENDER_FIELDS, ProcessMode, per_channel_point_offsets, pooled_neutral_axis
 from negpy.features.process.path import RenderPath, is_mono, render_path
 from negpy.features.toning.logic import toned_black
@@ -341,6 +342,57 @@ def _analysis_cache_key(settings: WorkspaceConfig, analysis_source_hash: str, fi
     )
 
 
+#: The process sliders that act on the print after the meters, so moving one keeps the readings.
+_AFTER_METERS = frozenset(
+    (
+        "white_point_offset",
+        "white_point_trim_red",
+        "white_point_trim_green",
+        "white_point_trim_blue",
+        "black_point_offset",
+        "black_point_trim_red",
+        "black_point_trim_green",
+        "black_point_trim_blue",
+        "hue_trim",
+    )
+)
+
+#: What the reference pass of a tiled render reports of its own meters.
+_REFERENCE_READINGS = (
+    "log_bounds",
+    "metered_anchor",
+    "textural_range",
+    "neutral_axis_refs",
+    "shadow_point",
+    "highlight_point",
+    "density_above_base",
+    "film_base_density",
+    "scan_clip_fractions",
+    "fade_white",
+    "fade_crossover",
+)
+
+#: How many tiled renders' readings are kept, a few numbers each.
+_TILED_READINGS_KEPT = 8
+
+
+def _tiled_meter_key(settings: WorkspaceConfig, *source: Any) -> tuple:
+    """Identity of what a tiled render meters; *source* names the photo and how it is read. Process and geometry count whole
+    but for ``_AFTER_METERS``, so a new field there meters again until it is known not to matter. Of the exposure, only what
+    the meters read counts."""
+    p, e = settings.process, settings.exposure
+    return (
+        source,
+        tuple(getattr(p, f.name) for f in fields(p) if f.name not in _AFTER_METERS),
+        settings.geometry,
+        e.cast_removal_strength > 0.0,
+        e.auto_exposure,
+        e.auto_normalize_contrast,
+        exposure_models.TARGETS_REVISION,
+        APP_CONFIG.preview_render_size,
+    )
+
+
 def _fill_analysis_overrides(cache, key, bounds, anchor, textural, neutral, shadow, highlight, density=None):
     """Fill the None overrides from the cache when its key matches; caller overrides win."""
     if cache is None or cache[0] != key:
@@ -473,6 +525,8 @@ class GPUEngine:
         self._analysis_cache: Optional[tuple] = None
         # (analysis_key, per-channel clipped fractions) for the scan-exposure warning.
         self._clip_cache: Optional[tuple] = None
+        # (key, reference pass readings, tile readings) of the last tiled renders, the newest last.
+        self._tiled_readings: deque = deque(maxlen=_TILED_READINGS_KEPT)
         # (key, prefiltered grid, clip fractions), keyed without the clip sliders.
         self._prefilter_cache: Optional[tuple] = None
         # (key, white) of the last fade white measured for a stale one, so drag ticks reuse it.
@@ -766,6 +820,8 @@ class GPUEngine:
         neutral_axis_override: Optional[tuple] = None,
         shadow_point_override: Optional[float] = None,
         highlight_point_override: Optional[float] = None,
+        # The overrides come from a render that metered the same, so a None among them is a reading too, not one to take.
+        metered: bool = False,
         apply_layout: bool = True,
         render_size_ref: Optional[float] = None,
         source_hash: Optional[str] = None,
@@ -946,7 +1002,8 @@ class GPUEngine:
 
         timing.lap("upload source")
         analysis_t0 = time.perf_counter()
-        cast_on = settings.exposure.cast_removal_strength > 0.0 and not tiling_mode
+        meters_here = not (tiling_mode or metered)
+        cast_on = settings.exposure.cast_removal_strength > 0.0 and meters_here
         # The neutral axis runs on both colour processes; B&W has no channels to balance.
         needs_axis = neutral_axis_override is None and cast_on and not is_mono(settings.process)
         _roll_luma = settings.process.use_luma_average and settings.process.is_locked_initialized
@@ -956,10 +1013,10 @@ class GPUEngine:
         # Auto Density reads the anchor, and so does Auto Grade's Shadow Reach on the transfer
         # path whatever Auto Density says. Previews also measure it for the Analysis-panel stats.
         anchor_used = settings.exposure.auto_exposure or (transfer and settings.exposure.auto_normalize_contrast)
-        needs_anchor = metered_anchor_override is None and not tiling_mode and (anchor_used or readback_metrics)
-        needs_textural = textural_range_override is None and not tiling_mode and settings.exposure.auto_normalize_contrast
-        needs_shadow = shadow_point_override is None and not tiling_mode and settings.exposure.auto_normalize_contrast
-        needs_highlight = highlight_point_override is None and not tiling_mode and settings.exposure.auto_normalize_contrast
+        needs_anchor = metered_anchor_override is None and meters_here and (anchor_used or readback_metrics)
+        needs_textural = textural_range_override is None and meters_here and settings.exposure.auto_normalize_contrast
+        needs_shadow = shadow_point_override is None and meters_here and settings.exposure.auto_normalize_contrast
+        needs_highlight = highlight_point_override is None and meters_here and settings.exposure.auto_normalize_contrast
 
         prefiltered = None
         cam_prefiltered = None
@@ -985,7 +1042,7 @@ class GPUEngine:
             if crossover_key is not None and cached is not None and cached[0] == crossover_key and proc.fade_crossover > 0.0:
                 table, measured_crossover = cached[1]
             else:
-                table, measured_crossover = resolve_crossover(settings.process, space, _faded_grid, measure=not tiling_mode)
+                table, measured_crossover = resolve_crossover(settings.process, space, _faded_grid, measure=meters_here)
                 if crossover_key is not None and measured_crossover is not None:
                     self._crossover_cache = (crossover_key, (table, measured_crossover))
             crossover = crossover_offsets(table, settings.process.fade_crossover)
@@ -995,7 +1052,7 @@ class GPUEngine:
         if source_base_log is NOT_READ:
             source_base_log = cached_base_log(analysis_source_hash)
         base_known_empty = source_base_log is None
-        needs_density = readback_metrics and not tiling_mode and not transfer and density_above_base_value is None and not base_known_empty
+        needs_density = readback_metrics and meters_here and not transfer and density_above_base_value is None and not base_known_empty
         if needs_bounds_analysis or needs_axis or needs_anchor or needs_textural or needs_shadow or needs_highlight or needs_density:
             # Keyed without the clip sliders: a clip drag reuses the grid and
             # re-runs only the percentile analysis.
@@ -3164,6 +3221,7 @@ class GPUEngine:
                 bounds_override=bounds_override,
                 cam_xyz=cam_xyz,
                 camera_wb=camera_wb,
+                analysis_source_hash=analysis_source_hash,
                 readback_metrics=readback_metrics,
                 memory_bounded=memory_bounded,
                 render_size_ref=render_size_ref,
@@ -3206,6 +3264,7 @@ class GPUEngine:
         source_base_log: Any = NOT_READ,
         to_texture: bool = False,
         scope_lut: Optional[np.ndarray] = None,
+        analysis_source_hash: Optional[str] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
         """Processes ultra-high resolution images using memory-efficient tiling."""
         h, w = img.shape[:2]
@@ -3256,6 +3315,30 @@ class GPUEngine:
         preview_scale = APP_CONFIG.preview_render_size / max(h, w)
         img_small = negpy_core.resize_linear(np.ascontiguousarray(img, dtype=np.float32), (int(w * preview_scale), int(h * preview_scale)))
 
+        # An edit that moves no meter prints with the readings of the last render.
+        meter_key = None
+        reference_readings: Dict[str, Any] = {}
+        tile_readings: Optional[tuple] = None
+        if analysis_source_hash is not None:
+            meter_key = _tiled_meter_key(
+                settings,
+                analysis_source_hash,
+                img.shape,
+                scale_factor,
+                None if bounds_override is None else (bounds_override.floors, bounds_override.ceils),
+                None if cam_xyz is None else (is_source_profile(cam_xyz), np.asarray(cam_xyz).tolist()),
+                None if camera_wb is None else list(camera_wb),
+                film_base,
+                source_base_log,
+                readback_metrics,
+            )
+            held = next((entry for entry in self._tiled_readings if entry[0] == meter_key), None)
+            if held is not None:
+                self._tiled_readings.remove(held)
+                _, reference_readings, tile_readings = held
+        settings = replace(settings, process=with_fade_white(settings.process, reference_readings.get("fade_white")))
+        settings = replace(settings, process=with_fade_crossover(settings.process, reference_readings.get("fade_crossover")))
+
         # This render meters the whole frame for the tiles; the CLAHE CDF it leaves behind
         # is the one they share. Taken from here rather than from the last preview, which
         # may belong to another image or to settings the export has since moved past.
@@ -3271,7 +3354,16 @@ class GPUEngine:
                 film_base=film_base,
                 source_base_log=source_base_log,
                 scope_lut=scope_lut,
+                bounds_override=reference_readings.get("log_bounds"),
+                metered_anchor_override=reference_readings.get("metered_anchor"),
+                textural_range_override=reference_readings.get("textural_range"),
+                neutral_axis_override=reference_readings.get("neutral_axis_refs"),
+                shadow_point_override=reference_readings.get("shadow_point"),
+                highlight_point_override=reference_readings.get("highlight_point"),
+                metered=bool(reference_readings),
             )
+        metrics_ref.update(reference_readings)
+        reference_readings = {name: metrics_ref[name] for name in _REFERENCE_READINGS if name in metrics_ref}
 
         global_cdfs = self._readback_clahe_cdf()
         # Every tile and global meter below takes the white the reference pass measured.
@@ -3372,51 +3464,82 @@ class GPUEngine:
                 sorted_grid=_sorted(),
             )
 
-        if bounds_override:
-            global_bounds = global_base_bounds = global_anchor_bounds = bounds_override
-        else:
-            global_bounds, global_base_bounds = resolve_bounds_detailed(settings.process, _analyze_global_bounds)
-            global_anchor_bounds = luma_source_bounds(settings.process, global_base_bounds)
-
-        # The meters follow process_to_texture's: the transfer curve reads working space
-        # against the fixed window.
         transfer = render_path(settings.process) is not RenderPath.PRINT
-        transfer_grid: Optional[np.ndarray] = None
-
-        def _meter_grid() -> np.ndarray:
-            nonlocal transfer_grid
-            if not transfer:
-                return _prefiltered()
-            if transfer_grid is None:
-                slide_stage = density_stage(settings.process, cam_xyz, camera_wb, unmix_m, fade_anchor_m)
-                transfer_grid = density_stage_grid(slide_stage, _analysis_img(), meter_roi, meter_buffer, _log_grid, tile_crossover)
-            return transfer_grid
-
-        meter_bounds = LogNegativeBounds(*transfer_bounds()) if transfer else global_anchor_bounds
-
-        global_neutral_axis = None
-        if settings.exposure.cast_removal_strength > 0.0 and not is_mono(settings.process):
-            if transfer:
-                global_neutral_axis = measure_transfer_neutral_axis(_meter_grid(), render_path(settings.process) is RenderPath.POSITIVE)
+        if tile_readings is not None:
+            (
+                global_bounds,
+                global_base_bounds,
+                global_neutral_axis,
+                global_metered_anchor,
+                global_textural_range,
+                global_shadow_point,
+                global_highlight_point,
+                tile_density,
+            ) = tile_readings
+        else:
+            if bounds_override:
+                global_bounds = global_base_bounds = global_anchor_bounds = bounds_override
             else:
-                global_neutral_axis = measure_neutral_axis_from_log(_meter_grid(), global_bounds, None, 0.0)
-            pooled_axis = pooled_neutral_axis(settings.process)
-            if pooled_axis is not None:
-                global_neutral_axis = blend_neutral_axis(global_neutral_axis, pooled_axis)
+                global_bounds, global_base_bounds = resolve_bounds_detailed(settings.process, _analyze_global_bounds)
+                global_anchor_bounds = luma_source_bounds(settings.process, global_base_bounds)
 
-        global_metered_anchor = None
-        if settings.exposure.auto_exposure or (transfer and settings.exposure.auto_normalize_contrast):
-            global_metered_anchor = measure_anchor_from_log(
-                _meter_grid(), meter_bounds, None, 0.0, assumed=transfer_assumed_anchor() if transfer else None
+            # The meters follow process_to_texture's: the transfer curve reads working space
+            # against the fixed window.
+            transfer_grid: Optional[np.ndarray] = None
+
+            def _meter_grid() -> np.ndarray:
+                nonlocal transfer_grid
+                if not transfer:
+                    return _prefiltered()
+                if transfer_grid is None:
+                    slide_stage = density_stage(settings.process, cam_xyz, camera_wb, unmix_m, fade_anchor_m)
+                    transfer_grid = density_stage_grid(slide_stage, _analysis_img(), meter_roi, meter_buffer, _log_grid, tile_crossover)
+                return transfer_grid
+
+            meter_bounds = LogNegativeBounds(*transfer_bounds()) if transfer else global_anchor_bounds
+
+            global_neutral_axis = None
+            if settings.exposure.cast_removal_strength > 0.0 and not is_mono(settings.process):
+                if transfer:
+                    global_neutral_axis = measure_transfer_neutral_axis(_meter_grid(), render_path(settings.process) is RenderPath.POSITIVE)
+                else:
+                    global_neutral_axis = measure_neutral_axis_from_log(_meter_grid(), global_bounds, None, 0.0)
+                pooled_axis = pooled_neutral_axis(settings.process)
+                if pooled_axis is not None:
+                    global_neutral_axis = blend_neutral_axis(global_neutral_axis, pooled_axis)
+
+            global_metered_anchor = None
+            if settings.exposure.auto_exposure or (transfer and settings.exposure.auto_normalize_contrast):
+                global_metered_anchor = measure_anchor_from_log(
+                    _meter_grid(), meter_bounds, None, 0.0, assumed=transfer_assumed_anchor() if transfer else None
+                )
+
+            global_textural_range = None
+            global_shadow_point = None
+            global_highlight_point = None
+            if settings.exposure.auto_normalize_contrast:
+                global_textural_range = measure_textural_range_from_log(_meter_grid(), None, 0.0)
+                global_shadow_point = measure_shadow_point_from_log(_meter_grid(), meter_bounds, None, 0.0)
+                global_highlight_point = measure_highlight_point_from_log(_meter_grid(), meter_bounds, None, 0.0)
+
+            tile_density = None
+            base_log = source_base_log if film_base is None else film_base
+            # Not worth a meter grid of its own: with none built, the reference pass read the same set bounds.
+            if metrics_ref.get("density_above_base") is not None and base_log is not NOT_READ and prefiltered_cache is not None:
+                tile_density = density_above_base(base_log, global_bounds, prefiltered_cache, unmix_m)
+
+            tile_readings = (
+                global_bounds,
+                global_base_bounds,
+                global_neutral_axis,
+                global_metered_anchor,
+                global_textural_range,
+                global_shadow_point,
+                global_highlight_point,
+                tile_density,
             )
-
-        global_textural_range = None
-        global_shadow_point = None
-        global_highlight_point = None
-        if settings.exposure.auto_normalize_contrast:
-            global_textural_range = measure_textural_range_from_log(_meter_grid(), None, 0.0)
-            global_shadow_point = measure_shadow_point_from_log(_meter_grid(), meter_bounds, None, 0.0)
-            global_highlight_point = measure_highlight_point_from_log(_meter_grid(), meter_bounds, None, 0.0)
+        if meter_key is not None:
+            self._tiled_readings.append((meter_key, reference_readings, tile_readings))
 
         # The readings the tiles print with replace the reference pass's own, which meters another
         # downsample: the bounds reported here are saved and print the frame's next render.
@@ -3437,10 +3560,8 @@ class GPUEngine:
             metrics_ref["final_bounds"] = trimmed_bounds
         if global_metered_anchor is not None:
             metrics_ref["metered_anchor"] = global_metered_anchor
-        base_log = source_base_log if film_base is None else film_base
-        # Not worth a meter grid of its own: with none built, the reference pass read the same set bounds.
-        if metrics_ref.get("density_above_base") is not None and base_log is not NOT_READ and prefiltered_cache is not None:
-            metrics_ref["density_above_base"] = density_above_base(base_log, global_bounds, prefiltered_cache, unmix_m)
+        if tile_density is not None:
+            metrics_ref["density_above_base"] = tile_density
 
         global_mask = None
         if settings.exposure.contrast_mask_strength > 0.0 and render_path(settings.process) is RenderPath.PRINT:

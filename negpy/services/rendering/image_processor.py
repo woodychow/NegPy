@@ -918,7 +918,9 @@ class ImageProcessor:
                     hair_masks = auto_hairs + manual_routed  # never mutate the cached list
             hair_token = hair_bake_token(orig_ret) if hair_masks else ""
 
-        source_hash = base_hash + hair_token + f"|res{w_cols}x{h_orig}" + _camera_token(cam_xyz, camera_wb)
+        # The cut too: a half-frame split whose crop box moves holds other pixels at the same size.
+        cut_token = f"|cut{gain_slices}o{source_orientation}" if gain_slices or source_orientation != 1 else ""
+        source_hash = base_hash + hair_token + f"|res{w_cols}x{h_orig}" + cut_token + _camera_token(cam_xyz, camera_wb)
 
         scale_factor = render_scale_factor(img.shape)
 
