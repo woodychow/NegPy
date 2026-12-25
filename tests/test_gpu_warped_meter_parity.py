@@ -1,5 +1,5 @@
 """The GPU meters the region the print shows when a crop is combined with a warp, and
-its meter caches follow the warp sliders."""
+its meter caches follow the geometry."""
 
 from dataclasses import replace
 
@@ -73,6 +73,48 @@ def test_a_fine_rotation_drag_re_meters():
         cached.destroy_all()
         fresh.destroy_all()
     np.testing.assert_allclose(after_drag, expected, atol=1e-4)
+
+
+def _metered(process: dict, **geo) -> WorkspaceConfig:
+    cfg = WorkspaceConfig()
+    return replace(cfg, geometry=replace(cfg.geometry, autocrop_offset=0, **geo), process=replace(cfg.process, **process))
+
+
+_REGION = {"analysis_rect": (0.05, 0.05, 0.45, 0.5)}
+_BOX = {"meter_rect": (0.5, 0.1, 0.95, 0.9)}
+
+
+@pytest.mark.parametrize(
+    "height, before, after",
+    [
+        pytest.param(192, _metered(_REGION), _metered(_REGION, rotation=2), id="half turn"),
+        pytest.param(192, _metered(_REGION, rotation=1), _metered(_REGION, rotation=3), id="half turn from upright"),
+        pytest.param(256, _metered(_REGION), _metered(_REGION, rotation=1), id="quarter turn of a square"),
+        pytest.param(192, _metered({}), _metered({}, crop_rect=(0.05, 0.05, 0.45, 0.5)), id="crop"),
+        pytest.param(192, _metered(_REGION), _metered(_REGION, flip_horizontal=True), id="horizontal flip"),
+        pytest.param(192, _metered(_REGION), _metered(_REGION, flip_vertical=True), id="vertical flip"),
+        pytest.param(192, _metered(_REGION), _metered(_REGION, converge_v=8.0), id="Tilt"),
+        pytest.param(192, _metered(_REGION), _metered(_REGION, converge_h=8.0), id="Swing"),
+        pytest.param(192, _metered(_REGION), _metered(_REGION, distortion_k1=0.1), id="distortion"),
+        pytest.param(192, _metered(_BOX), _metered(_BOX, crop_to_valid=True), id="Crop Empty Corners over a meter box"),
+        pytest.param(192, _metered(_BOX), _metered(_BOX, crop_rect=(0.0, 0.0, 1.0, 1.0)), id="whole-frame crop over a meter box"),
+    ],
+)
+def test_a_geometry_change_re_meters(height, before, after):
+    from negpy.services.rendering.gpu_engine import GPUEngine
+
+    img = _scene()[:height]
+    cached, fresh = GPUEngine(), GPUEngine()
+    try:
+        _, first = _gpu(cached, img, before, source_hash="s")
+        changed, metrics = _gpu(cached, img, after, source_hash="s")
+        expected, expected_metrics = _gpu(fresh, img, after, source_hash="s")
+    finally:
+        cached.destroy_all()
+        fresh.destroy_all()
+    assert first["metered_anchor"] != expected_metrics["metered_anchor"], "the change must move the meter"
+    assert metrics["metered_anchor"] == expected_metrics["metered_anchor"]
+    np.testing.assert_array_equal(changed, expected)
 
 
 def test_the_contrast_mask_follows_a_fine_rotation_drag():
