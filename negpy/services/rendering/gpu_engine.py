@@ -1003,8 +1003,9 @@ class GPUEngine:
             prefilter_key = (
                 (
                     analysis_source_hash,
-                    # roi already reflects rotation/crop_rect/autocrop_offset; flips and the
-                    # warps move pixels without changing it.
+                    # roi reflects crop_rect and autocrop_offset. A flip, a warp, a half turn or a
+                    # turn of a square frame can leave it unchanged.
+                    settings.geometry.rotation,
                     settings.geometry.flip_horizontal,
                     settings.geometry.flip_vertical,
                     settings.geometry.fine_rotation,
@@ -1014,7 +1015,8 @@ class GPUEngine:
                     roi,
                     p.analysis_buffer,
                     p.analysis_rect,
-                    p.meter_rect,
+                    # A crop turns the meter box off, even one that keeps the whole frame.
+                    None if crops_frame(settings.geometry) else p.meter_rect,
                     p.crosstalk_strength,
                     p.crosstalk_matrix,
                     p.crosstalk_process,

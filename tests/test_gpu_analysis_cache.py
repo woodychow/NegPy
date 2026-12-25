@@ -7,6 +7,7 @@ GPU-guarded end-to-end check that a creative-slider drag reuses the analysis.
 
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 from negpy.domain.models import WorkspaceConfig
 from negpy.services.rendering.gpu_engine import (
@@ -178,6 +179,19 @@ class TestAnalysisReuseOnGPU(unittest.TestCase):
             finally:
                 ge.analyze_log_exposure_bounds_from_log = real
             self.assertEqual(calls["n"], 1, "analysis must be cached across a creative-slider change")
+        finally:
+            eng.destroy_all()
+
+    def test_a_clip_drag_reuses_the_grid(self):
+        import negpy.services.rendering.gpu_engine as ge
+
+        eng = self.GPUEngine()
+        try:
+            cfg = WorkspaceConfig()
+            with patch.object(ge, "prefilter_log_grid", wraps=ge.prefilter_log_grid) as grid:
+                for clip in (0.0, 0.02, 0.05):
+                    self._render(eng, replace(cfg, process=replace(cfg.process, luma_range_clip=clip)), analysis_source_hash="frame")
+            self.assertEqual(grid.call_count, 1)
         finally:
             eng.destroy_all()
 
