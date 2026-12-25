@@ -773,6 +773,8 @@ class GPUEngine:
         vignette_full_crop: Optional[Tuple[int, int, int, int]] = None,
         local_maps: Optional[np.ndarray] = None,
         analysis_source_hash: Optional[str] = None,
+        # The photo of a render that keeps no meters (a tiled render's reference pass), for its planes.
+        plane_hash: Optional[str] = None,
         cam_xyz: Optional[list] = None,
         camera_wb: Optional[list] = None,
         contrast_mask_override: Optional[Tuple[np.ndarray, float, Tuple[int, int, int, int]]] = None,
@@ -1146,6 +1148,14 @@ class GPUEngine:
                 density_above_base_value,
             )
 
+        # The photo the planes below come from. A render that names none (a contact sheet frame) equals
+        # no other, so no later render reuses its planes.
+        plane_source: Any = analysis_key
+        if plane_source is None and plane_hash is not None:
+            plane_source = (plane_hash, None if unmix_m is None else unmix_m.tobytes())
+        elif plane_source is None:
+            plane_source = object()
+
         # Same helper, same pre-geometry array as the CPU engine, so the two mask alike.
         # Keyed off the meter, so only the Contrast Mask slider's own value stays live.
         mask_plane = None
@@ -1170,7 +1180,7 @@ class GPUEngine:
                 geo = settings.geometry
                 bw_weights = plane_weights(settings.process, settings.exposure)
                 mask_key = (
-                    analysis_key,
+                    plane_source,
                     bounds,
                     roi,
                     (h_rot, w_rot),
@@ -1225,7 +1235,7 @@ class GPUEngine:
                 )
                 diff_weights = plane_weights(settings.process, settings.exposure)
                 grid_key = (
-                    analysis_key,
+                    plane_source,
                     roi,
                     (h_rot, w_rot),
                     (geo.rotation, geo.fine_rotation, geo.flip_horizontal, geo.flip_vertical, geo.converge_v, geo.converge_h, k1_eff),
@@ -3161,6 +3171,7 @@ class GPUEngine:
                 settings,
                 scale_factor,
                 bounds_override=bounds_override,
+                plane_hash=analysis_source_hash,
                 cam_xyz=cam_xyz,
                 camera_wb=camera_wb,
                 readback_metrics=readback_metrics,
@@ -3194,6 +3205,7 @@ class GPUEngine:
         settings: WorkspaceConfig,
         scale_factor: float,
         bounds_override: Optional[Any] = None,
+        plane_hash: Optional[str] = None,
         cam_xyz: Optional[list] = None,
         camera_wb: Optional[list] = None,
         film_base: Optional[tuple] = None,
@@ -3260,6 +3272,7 @@ class GPUEngine:
                 img_small,
                 settings,
                 scale_factor=scale_factor,
+                plane_hash=plane_hash,
                 cam_xyz=cam_xyz,
                 camera_wb=camera_wb,
                 readback_metrics=readback_metrics,
