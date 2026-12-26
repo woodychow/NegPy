@@ -958,6 +958,8 @@ def test_the_marks_are_painted_once_for_each_picture(app, monkeypatch, handle):
     app.canvas.grab()
     painted, pictures, sub = _painted(app, monkeypatch), [], gpu.canvas._subwidget
     monkeypatch.setattr(app.overlay, "_late_paint", QTimer(interval=60_000, singleShot=True))  # a slow GPU sets it off
+    app.overlay._rotation_grid_timer.stop()  # and this one, which hides the grid
+    monkeypatch.setattr(app.overlay, "_rotation_grid_timer", QTimer())
     present = sub._rc_present_bitmap
     monkeypatch.setattr(sub, "_rc_present_bitmap", lambda **kw: (pictures.append(len(painted)), present(**kw)))
     for step in range(1, 5):
