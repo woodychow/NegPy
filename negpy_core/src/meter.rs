@@ -192,16 +192,28 @@ fn rms_chroma(n: [f32; 3]) -> f32 {
     ((((r - g) * (r - g) + (g - b) * (g - b)) + (r - b) * (r - b)) / 3.0).sqrt()
 }
 
-/// `_subject_cells` for one normalized triplet: foliage or sky by hue and chroma.
-fn is_subject(n: [f32; 3], subjects: &[(f32, f32, f32); 2]) -> bool {
+/// The offsets of one normalized triplet from its green, `t = (dR + dB) / 2` and
+/// `s = (dR - dB) / 2`, and their length, the chroma.
+pub fn offsets_from_green(n: [f32; 3]) -> (f32, f32, f32) {
     let (dr, db) = (n[0] - n[1], n[2] - n[1]);
     let (t, s) = ((dr + db) / 2.0, (dr - db) / 2.0);
     // np.hypot of float32 rounds the exact hypotenuse once.
     let chroma = ((t as f64) * (t as f64) + (s as f64) * (s as f64)).sqrt() as f32;
+    (t, s, chroma)
+}
+
+/// The hue of those offsets in degrees: 0 is green, 45 yellow.
+pub fn hue(t: f32, s: f32) -> f32 {
+    crate::mathf::atan2f(-s, t) * (180.0f32 / std::f32::consts::PI)
+}
+
+/// `_subject_cells` for one normalized triplet: foliage or sky by hue and chroma.
+fn is_subject(n: [f32; 3], subjects: &[(f32, f32, f32); 2]) -> bool {
+    let (t, s, chroma) = offsets_from_green(n);
     if !subjects.iter().any(|&(c, _, _)| chroma > c) {
         return false;
     }
-    let hue = crate::mathf::atan2f(-s, t) * (180.0f32 / std::f32::consts::PI);
+    let hue = hue(t, s);
     subjects
         .iter()
         .any(|&(c, lo, hi)| chroma > c && hue > lo && hue < hi)
