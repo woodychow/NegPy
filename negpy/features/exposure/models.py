@@ -223,6 +223,22 @@ EXPOSURE_CONSTANTS: Dict[str, Any] = {
     # Width (percentile points) of the luma-extreme band the same-pixel color
     # floor refs read; Color Clip sets the band's depth.
     "color_bounds_band_width": 4.0,
+    # Clear sky: the band's white moves to its textured near-neutrals. A pair is a ramp from none
+    # to all. Texture blocks along the grid's long edge, and the log density those around a cell span.
+    "color_bounds_texture_blocks": 100.0,
+    "color_bounds_texture_gate": (0.03, 0.07),
+    # Chroma of a smooth cell in neutral_axis_sky_hue, read against the band's white, and the share
+    # of the frame such cells cover.
+    "color_bounds_sky_chroma": (0.02, 0.10),
+    "color_bounds_sky_share": (0.05, 0.25),
+    # Chroma where a textured cell stops counting, and the share that counts: of the band, and of
+    # its textured cells. A field of flowers has few, and their mean is no white.
+    "color_bounds_white_chroma": 0.15,
+    "color_bounds_white_of_band": (0.0, 0.04),
+    "color_bounds_white_of_textured": (0.05, 0.20),
+    # Hue of the band's white against the textured one, into and out of the range daylight
+    # explains. Outside it the textured cells are a color: a lamp, sand, gold.
+    "color_bounds_white_hue": ((-115.0, -100.0), (-60.0, -45.0)),
     # Clamp on each channel's deviation from green at any anchor.
     "midtone_cast_max_offset": 0.2,
     # Curvature clamp (fraction of slope, <0.5): keeps the per-channel core

@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 # Bump in any change that alters the bounds a frame measures for unchanged settings. Saved
 # per-frame bounds from an older version are dropped at startup (migrations/bounds.py).
-BOUNDS_VERSION = 13
+BOUNDS_VERSION = 14
 
 # Contrast Mask blur sigma, per-cent of the analysis grid's short side. Of the grid, not of
 # the render, so preview and export mask alike. Near the Frontier HyperTone blur's spread.
@@ -705,6 +705,7 @@ def _same_pixel_color_floor_refs(
     img_log: ImageBuffer,
     luma_floors: list,
     luma_ceils: list,
+    neutral_floors: list,
     base_refs: Tuple[float, float, float],
     color_clip: float,
 ) -> Optional[Tuple[float, float, float]]:
@@ -716,6 +717,8 @@ def _same_pixel_color_floor_refs(
     object per channel, so colored highlight content masquerades as film cast;
     a shared chroma-gated set cannot. The thin end needs no such treatment —
     density on real film is bounded below by base, anchoring per-channel ceils.
+    A clear sky's haze is that lowest-chroma set, and reading it as white tints the
+    frame pink; there the refs move to the band's textured near-neutrals.
     None when the band's neutral set is too small or too chromatic (caller falls
     back to the percentile pass).
     """
@@ -729,13 +732,21 @@ def _same_pixel_color_floor_refs(
         int(c["neutral_axis_min_pixels"]),
         float(c["color_bounds_band_width"]),
     )
+    clear_sky = (
+        (c["color_bounds_texture_blocks"], c["color_bounds_texture_gate"]),
+        (c["color_bounds_sky_chroma"], c["neutral_axis_sky_hue"], c["color_bounds_sky_share"]),
+        (c["color_bounds_white_chroma"], c["color_bounds_white_of_band"], c["color_bounds_white_of_textured"]),
+        c["color_bounds_white_hue"],
+    )
     refs = negpy_core.same_pixel_color_floor_refs(
         np.ascontiguousarray(img_log, dtype=np.float32),
         [float(v) for v in luma_floors],
         [float(v) for v in luma_ceils],
+        [float(v) for v in neutral_floors],
         [float(v) for v in base_refs],
         float(color_clip),
         constants,
+        clear_sky,
     )
     return None if refs is None else (refs[0], refs[1], refs[2])
 
@@ -809,7 +820,9 @@ def analyze_log_exposure_bounds_from_log(
     # margin-mode clips.
     c_floors, c_ceils = _sample_log_bounds(img_log, color_clip, 0.0, sorted_grid)
     if color_clip >= 0:
-        sp = _same_pixel_color_floor_refs(img_log, floors, ceils, (c_ceils[0], c_ceils[1], c_ceils[2]), color_clip)
+        # Luma Range Clip moves `floors`; what counts as neutral does not follow it.
+        neutral_floors = floors if percentile_clip == 0 else _sample_log_bounds(img_log, 0.0, base_luma, sorted_grid)[0]
+        sp = _same_pixel_color_floor_refs(img_log, floors, ceils, neutral_floors, (c_ceils[0], c_ceils[1], c_ceils[2]), color_clip)
         if sp is not None:
             c_floors = [sp[0], sp[1], sp[2]]
     spans = [c_floors[ch] - c_ceils[ch] for ch in range(3)]
