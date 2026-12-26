@@ -7,6 +7,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 
 from negpy.domain.models import WorkspaceConfig
 from negpy.features.retouch.logic import manual_bake_token
@@ -90,6 +91,62 @@ class TestIncrementalMatchesFullRecompute:
 
 
 class TestIncrementalSkipsUnchangedWork:
+    def test_another_stroke_in_its_place_falls_back_too(self):
+        img, strokes = _scene()
+        proc = ImageProcessor()
+        _bake(proc, img, _config(strokes[:2]))
+        settings = _config([strokes[0], strokes[2]])
+        np.testing.assert_array_equal(_bake(proc, img, settings)[0], _bake(ImageProcessor(), img, settings)[0])
+
+    def test_a_photo_that_comes_back_keeps_its_heals_beside_the_other_size(self):
+        img, strokes = _scene()
+        half = np.ascontiguousarray(img[::2, ::2])
+        proc = ImageProcessor()
+        _bake(proc, img, _config(strokes[:2]))
+        proc.release_source_cache()
+        _bake(proc, img, _config(strokes[:2]))
+        _bake(proc, half, _config(strokes[:2]))
+        with patch.object(ip_mod, "apply_heal_strokes", wraps=ip_mod.apply_heal_strokes) as spy:
+            _bake(proc, img, _config(strokes))
+        assert [len(call.args[1]) for call in spy.call_args_list] == [1]
+
+    @pytest.mark.parametrize("change", ["line", "search stroke"])
+    def test_a_repair_in_place_of_another_matches_a_full_recompute(self, change):
+        img, strokes = _scene()
+        img[60:62, :] = img[150:152, :] = 0.7
+        size = _size_at_ref(10.0, img.shape[:2])
+        if change == "line":
+            before, after = (_config(strokes[:1], [(0.05, y / 240, 0.95, y / 240, size)]) for y in (61.0, 151.0))
+        else:
+            before, after = (_config([([[x - 0.02, y], [x + 0.02, y]], size, 0.0, 0.0)]) for ((x, y),), *_ in strokes[:2])
+        proc = ImageProcessor()
+        first, _ = _bake(proc, img, before)
+        got, _ = _bake(proc, img, after)
+        want, _ = _bake(ImageProcessor(), img, after)
+        np.testing.assert_array_equal(got, want)
+        assert not np.array_equal(got, first)
+
+    def test_a_second_line_and_a_heal_taken_back_keep_the_first_line(self):
+        img, strokes = _scene()
+        img[60:62, :] = img[150:152, :] = 0.7
+        lines = [(0.05, y / 240, 0.95, y / 240, _size_at_ref(10.0, img.shape[:2])) for y in (61.0, 151.0)]
+        proc, seen = ImageProcessor(), []
+        for settings in (_config(strokes[:2], lines[:1]), _config(strokes[:2], lines), _config(strokes[:1], lines)):
+            got, _ = _bake(proc, img, settings)
+            np.testing.assert_array_equal(got, _bake(ImageProcessor(), img, settings)[0])
+            seen.append(float(got[150:152, 40:200].mean()))
+        assert seen[0] > 0.65 and max(seen[1:]) < 0.6
+
+    def test_a_legacy_spot_heals_ahead_of_the_strokes(self):
+        img, (stroke, *_) = _scene()
+        ((x, y),), size = stroke[:2]
+        base = _config([stroke])
+        settings = replace(base, retouch=replace(base.retouch, manual_dust_spots=[(x + 0.02, y, size)]))
+        spot = ([[x + 0.02, y]], size, 0.0, 0.0)
+        want, other = (ip_mod.apply_heal_strokes(ip_mod.apply_heal_strokes(img, [a]), [b]) for a, b in ((spot, stroke), (stroke, spot)))
+        assert not np.array_equal(want, other)
+        np.testing.assert_array_equal(_bake(ImageProcessor(), img, settings)[0], want)
+
     def test_appending_a_stroke_heals_only_the_new_one(self):
         img, strokes = _scene()
         proc = ImageProcessor()
@@ -178,12 +235,12 @@ class TestManualBake:
         want, _ = proc.run_pipeline(img, settings, "src", **kw)
         assert proc._luma_cache._entries, "the speck repair must run for this test to mean anything"
         baked = proc._manual_cache._entries[0][1][0]
-        cached_detect = proc._retouch_detect_value
+        cached_detect = proc._retouch_detect_cache._entries[0][1]
         proc.engine_cpu.cache.clear()
         with patch.object(proc, "_detect_luma", wraps=proc._detect_luma) as spy:
             got, _ = proc.run_pipeline(baked, settings, "src", skip_flatfield=True, source_baked=True, cache_stages=False, **kw)
             spy.assert_not_called()
-        assert proc._retouch_detect_value is cached_detect
+        assert [value for _key, value in proc._retouch_detect_cache._entries] == [cached_detect]
         np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
     def test_auto_hairs_inpaint_once_before_manual_heals(self):
@@ -212,8 +269,8 @@ class TestManualBake:
                 proc.run_pipeline(img, cfg, "src", render_size_ref=240, prefer_gpu=False, readback_metrics=False)
 
         assert len(hair_calls) == 1, f"auto hair re-inpainted on manual stroke append ({len(hair_calls)} calls)"
-        assert proc._manual_inc_out is not None
-        assert float(proc._manual_inc_out[88:95, 118:125].min()) > 0.25, "unhealed hair leaked into manual heal donor"
+        healed = proc._heals._entries[0][2][-1]
+        assert float(healed[88:95, 118:125].min()) > 0.25, "unhealed hair leaked into manual heal donor"
 
     def test_scratch_threshold_change_invalidates_incremental_heal_cache(self):
         """Changing scratch_threshold re-runs lines and re-applies heal strokes on the updated line buffer."""
@@ -245,12 +302,12 @@ class TestManualBake:
 
         cfg1 = replace(_config(strokes[:2]), retouch=replace(_config(strokes[:2]).retouch, clone_strokes=[clone_from_speck]))
         proc.run_pipeline(img, cfg1, "src", render_size_ref=240, prefer_gpu=False, readback_metrics=False)
-        before_clone = proc._clone_out.copy()
+        before_clone = proc._clones._entries[0][2].copy()
 
         # Third heal stroke repairs the speck at (61.5, 191.5) that clone copies from.
         cfg2 = replace(_config(strokes), retouch=replace(_config(strokes).retouch, clone_strokes=[clone_from_speck]))
         proc.run_pipeline(img, cfg2, "src", render_size_ref=240, prefer_gpu=False, readback_metrics=False)
-        after_clone = proc._clone_out.copy()
+        after_clone = proc._clones._entries[0][2].copy()
         assert not np.array_equal(before_clone, after_clone), "clone cache served stale unhealed source"
 
     def test_wide_scratch_line_inpaints_before_manual_heal_and_caches_across_renders(self):
@@ -286,8 +343,9 @@ class TestManualBake:
             proc.run_pipeline(img, cfg2, "src", render_size_ref=320, prefer_gpu=False, readback_metrics=False)
 
         assert call_order == ["hair", "heal"], f"expected cached hair->heal order, got {call_order}"
-        assert proc._manual_inc_masks
-        assert float(proc._manual_inc_out[156:164, 316:325].mean()) < 0.55
+        masks, _lined, healed = proc._heals._entries[0][2]
+        assert masks
+        assert float(healed[156:164, 316:325].mean()) < 0.55
 
 
 class TestSearchStrokes:
@@ -346,6 +404,35 @@ class TestSearchStrokes:
                 img, settings, "src", render_size_ref=240, prefer_gpu=False, readback_metrics=False, detect_buffer=plane
             )
         assert seen[0] is plane
+
+
+def test_stroke_baselines_keep_the_other_size_of_one_frame_only():
+    from negpy.services.rendering.image_processor import _StrokeBaselines
+
+    held = _StrokeBaselines()
+    full, proxy, third = (np.zeros((n, n, 3), np.float32) for n in (40, 10, 20))
+    held.put(full, ("a",), "full")
+    held.put(proxy, ("a",), "proxy")
+    assert held.get(full) == (("a",), "full") and held.get(proxy) == (("a",), "proxy") and held.get(full.copy()) == ((), None)
+    held.put(third, ("a",), "third")
+    assert held.get(proxy)[1] == "proxy" and held.get(full)[1] is None, "two sizes at most"
+    for _ in range(2):
+        held.put(proxy.copy(), ("a",), "again")
+    assert held.get(proxy)[1] is None and held.get(third)[1] == "third", "one buffer for each size"
+    held.put(full, ("a", "b"), "newer")
+    assert len(held._entries) == 1, "other strokes are another edit or another photo"
+
+    held.put(proxy, ("a", "b"), "proxy")
+    held.drop_older()
+    held.put(full, ("a", "b"), "full")
+    assert held.get(proxy)[1] is None, "a size from before the load is not used again"
+    held.put(proxy, ("a", "b"), "proxy")
+    assert held.get(full)[1] == "full"
+
+    held.drop_older()
+    assert held.get(proxy)[1] == "proxy", "the photo is back"
+    held.put(full, ("a", "b"), "full")
+    assert held.get(proxy)[1] == "proxy"
 
 
 def test_two_slot_cache_keeps_the_other_resolution_of_one_source_only():

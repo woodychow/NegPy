@@ -251,6 +251,63 @@ def test_detect_luma_reuses_stats_across_threshold_changes(monkeypatch) -> None:
     assert len(calls) == 2, "dust_size changes the blur windows and must recompute"
 
 
+def test_a_render_at_the_other_size_repeats_no_repair(monkeypatch) -> None:
+    """A drag in HQ renders the proxy ahead of the full-size print."""
+    from dataclasses import replace
+
+    import negpy.services.rendering.image_processor as ip
+    from negpy.features.retouch.models import RetouchConfig
+
+    rng = np.random.default_rng(42)
+    full = (np.full((160, 240, 3), 0.18) * (1.0 + rng.normal(0, 0.02, (160, 240, 3)))).astype(np.float32)
+    full[80:83, 80:83] = 0.005
+    ir = np.full((160, 240), 0.8, np.float32)
+    ir[40:44, 40:44] = 0.1
+    buffers = [(full, ir), (full[::2, ::2].copy(), ir[::2, ::2].copy())]
+    clone = (((0.7, 0.6), (0.75, 0.6)), 10.0, 0.1, 0.1, 1.0, 0.5, True)
+    heals = tuple((((x, 0.3),), 8.0, 0.0, 0.0) for x in (0.2, 0.4, 0.6))
+    ret = RetouchConfig(dust_remove=True, ir_dust_remove=True, manual_heal_strokes=heals[:2], clone_strokes=(clone,))
+    cfg = replace(WorkspaceConfig(), retouch=ret)
+
+    calls = []
+    repairs = ["apply_clone_strokes", "apply_heal_strokes", "compute_dust_stats", "detect_luma_score", "ir_ratio"]
+    healed = []
+    for name in repairs:
+        monkeypatch.setattr(ip, name, lambda *a, _name=name, _real=getattr(ip, name), **k: (calls.append(_name), _real(*a, **k))[1])
+
+    def render(service, i, config=cfg, photo="photo"):
+        img, plane = buffers[i]
+        return service.run_pipeline(img, config, photo, render_size_ref=240, prefer_gpu=False, readback_metrics=False, ir_buffer=plane)[0]
+
+    service = ImageProcessor()
+    first = [render(service, i) for i in (0, 1)]
+    assert sorted(calls) == sorted(2 * repairs)
+    calls.clear()
+    again = [render(service, i) for i in (0, 1)]
+    assert calls == []
+    for i in (0, 1):
+        np.testing.assert_array_equal(again[i], first[i])
+        np.testing.assert_array_equal(again[i], render(ImageProcessor(), i))
+
+    calls.clear()
+    real = ip.apply_heal_strokes
+    monkeypatch.setattr(ip, "apply_heal_strokes", lambda img, strokes: (healed.append(len(strokes)), real(img, strokes))[1])
+    one_more = replace(cfg, retouch=replace(ret, manual_heal_strokes=heals))
+    out = render(service, 0, one_more)
+    assert healed == [1], "a new stroke costs that stroke alone"
+    np.testing.assert_array_equal(out, render(ImageProcessor(), 0, one_more))
+    for i in (0, 1):
+        render(service, i)
+
+    calls.clear()
+    service.release_source_cache()
+    assert len(service._heals._entries) == len(service._clones._entries) == 1
+    render(service, 1)
+    assert calls == [], "the size rendered last stays"
+    render(service, 0)
+    assert sorted(calls) == repairs
+
+
 def test_detect_luma_reruns_the_gate_on_hair_threshold(monkeypatch) -> None:
     from dataclasses import replace
 

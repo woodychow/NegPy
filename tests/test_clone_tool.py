@@ -102,6 +102,8 @@ def test_pipeline_bake_is_incremental_and_matches_a_full_recompute():
     assert seen == [1, 1, 1]
     np.testing.assert_allclose(out, apply_clone_strokes(img, strokes))
     assert proc._clone_bake(img, _config(strokes[:1])) is not out
+    moved = [strokes[1], strokes[0]]
+    np.testing.assert_array_equal(proc._clone_bake(img, _config(moved)), apply_clone_strokes(img, moved))
 
 
 def test_run_pipeline_renders_the_clone():

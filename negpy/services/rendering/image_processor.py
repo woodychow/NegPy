@@ -469,6 +469,32 @@ class _TwoSlotCache:
         self._entries = []
 
 
+class _StrokeBaselines:
+    """The last bake of painted strokes, from which the next stroke goes on. An entry serves only its own input array.
+    The same strokes on the frame's other size stay beside the newest."""
+
+    def __init__(self) -> None:
+        self._entries: List[Tuple[np.ndarray, tuple, Any]] = []
+        self._released = False
+
+    def get(self, img: np.ndarray) -> Tuple[tuple, Any]:
+        """(strokes, result) of the last bake on *img*, or ((), None). A hit also marks the photo as back."""
+        for held, strokes, result in self._entries:
+            if held is img:
+                self._released = False
+                return strokes, result
+        return (), None
+
+    def put(self, img: np.ndarray, strokes: tuple, result: Any) -> None:
+        other_size = [e for e in self._entries if e[0].shape != img.shape and e[1] == strokes and not self._released]
+        self._entries, self._released = [(img, strokes, result), *other_size[:1]], False
+
+    def drop_older(self) -> None:
+        """The newest stays in case its photo comes back. A bake of anything else drops it."""
+        del self._entries[1:]
+        self._released = True
+
+
 def _unmix_source(f32_buffer: np.ndarray, params: WorkspaceConfig) -> np.ndarray:
     """The unmix `_load_source_f32(unmix=False)` left out, on the whole source or on one half,
     as the preview unmixes a half alone. Triplets are never unmixed; a stitch holding one
@@ -526,16 +552,14 @@ class ImageProcessor:
         self._held_meter_rect: Optional[Tuple[Tuple[str, str], Any]] = None
 
         # Source-space dust detection cache. Geometry is out of the key because strokes are
-        # source-normalized, and resolution is out so an export reuses the preview regions.
-        self._retouch_detect_key: Optional[tuple] = None
-        self._retouch_detect_value: Optional[tuple] = None
+        # source-normalized. The size in it is the detection plane's, so an export can reuse the preview regions.
+        self._retouch_detect_cache = _TwoSlotCache()
         # Threshold-independent stat maps: they survive threshold-slider drags.
         self._dust_stats_key: Optional[tuple] = None
         self._dust_stats_value: Optional[tuple] = None
         # IR ratio + gain map at detection scale, keyed on source only so it survives
         # threshold drags. Shared by the attenuation bake and IR detection.
-        self._ir_ratio_key: Optional[tuple] = None
-        self._ir_ratio_value: Optional[tuple] = None
+        self._ir_ratio_cache = _TwoSlotCache()
         # Inpainted source for hairs, keyed on (source+detection params, buffer res)
         # so creative-slider drags reuse it instead of re-inpainting every frame.
         self._hair_cache = _TwoSlotCache()
@@ -547,24 +571,14 @@ class ImageProcessor:
         # through the manual token in source_hash.
         self._luma_cache = _TwoSlotCache()
         self._manual_cache = _TwoSlotCache()
-        # Baseline for _manual_bake: painting one more stroke costs that stroke alone. Any change
-        # that is not a strict append resets it. Keyed on the input buffer's identity, because
+        # Baselines for _manual_bake and _clone_bake: painting one more stroke costs that stroke alone. Any
+        # change that is not a strict append resets them. Keyed on the input buffer's identity, because
         # source_key hashes the stroke list and so changes on every stroke.
-        self._manual_inc_img: Optional[np.ndarray] = None
-        self._manual_inc_heal_strokes: tuple = ()
-        self._manual_inc_lines: tuple = ()
-        self._manual_inc_searched: tuple = ()
-        self._manual_inc_threshold: Optional[float] = None
-        self._manual_inc_masks: List[np.ndarray] = []
-        self._manual_inc_lined: Optional[np.ndarray] = None
-        self._manual_inc_out: Optional[np.ndarray] = None
-        # Clone cache, keyed on input identity like the manual baseline; a strict append extends it.
-        self._clone_img: Optional[np.ndarray] = None
-        self._clone_strokes: tuple = ()
-        self._clone_out: Optional[np.ndarray] = None
+        self._heals = _StrokeBaselines()
+        self._clones = _StrokeBaselines()
 
         # Prefetched export source for the batch worker. The gate serializes the
-        # prepare compute: the decode/bake caches above are single-slot.
+        # prepare compute: the decode/bake caches above hold one frame.
         self._prepare_gate = threading.Lock()
         self._prepare_slot: Optional[Tuple[tuple, Tuple[np.ndarray, str, str]]] = None
 
@@ -606,16 +620,16 @@ class ImageProcessor:
         # discriminates like the detection shape but resolves before the downsample runs.
         # Keying on the result made the second caller repay a full-res erode to build a
         # key it then hit.
-        key = (source_key, ir_buffer.shape, target)
-        if key == self._ir_ratio_key and self._ir_ratio_value is not None:
-            return self._ir_ratio_value
+        key = (source_key, (ir_buffer.shape, target))
+        cached = self._ir_ratio_cache.get(key)
+        if cached is not None:
+            return cached
         # Min-preserving, not _downsample_to_long_edge: INTER_AREA averages a sub-pixel
         # hair's dip away. A no-op on the preview path, where preview_ir already arrives
         # min-pooled at this scale.
         ir_det = downsample_ir(np.ascontiguousarray(ir_buffer, dtype=np.float32), target)
         val = ir_ratio(ir_det, _downsample_to_long_edge(img, target))
-        self._ir_ratio_key = key
-        self._ir_ratio_value = val
+        self._ir_ratio_cache.put(key, val)
         return val
 
     def _ir_bake(
@@ -689,8 +703,9 @@ class ImageProcessor:
             settings.process.process_mode,
             small.shape,
         )
-        if key == self._retouch_detect_key and self._retouch_detect_value is not None:
-            return self._retouch_detect_value
+        cached = self._retouch_detect_cache.get(key)
+        if cached is not None:
+            return cached
 
         stats_key = (source_key, int(ret.dust_size), small.shape)
         if stats_key == self._dust_stats_key and self._dust_stats_value is not None:
@@ -702,8 +717,7 @@ class ImageProcessor:
         score, hair_luma = detect_luma_score(small, ret.dust_threshold, ret.dust_size, stats=stats, hair_threshold=ret.dust_hair_threshold)
         score, hair_luma = drop_exclusions(score, hair_luma, ret.dust_exclusion_strokes)
         value = (score, [hair_luma] if hair_luma is not None else [])
-        self._retouch_detect_key = key
-        self._retouch_detect_value = value
+        self._retouch_detect_cache.put(key, value)
         return value
 
     def _luma_bake(self, img: np.ndarray, score: Optional[np.ndarray], cache_key: str, label: str = _DUST_STEP) -> np.ndarray:
@@ -744,6 +758,7 @@ class ImageProcessor:
         key = (source_key, img.shape)
         cached = self._manual_cache.get(key)
         if cached is not None:
+            self._heals.get(img)  # after a photo switch, this photo is back
             return cached
 
         self._slow_step("repairing dust")
@@ -758,15 +773,13 @@ class ImageProcessor:
         strokes = tuple(getattr(settings.retouch, "clone_strokes", ()))
         if self._is_flat(settings) or not strokes:
             return img
-        done = self._clone_strokes
-        if self._clone_img is img and self._clone_out is not None and strokes[: len(done)] == done:
-            if len(strokes) == len(done):
-                return self._clone_out
-            out = apply_clone_strokes(self._clone_out, strokes[len(done) :])
-        else:
+        done, out = self._clones.get(img)
+        if out is None or strokes[: len(done)] != done:
             self._slow_step("cloning")
             out = apply_clone_strokes(img, strokes)
-        self._clone_img, self._clone_strokes, self._clone_out = img, strokes, out
+        elif len(strokes) > len(done):
+            out = apply_clone_strokes(out, strokes[len(done) :])
+        self._clones.put(img, strokes, out)
         return out
 
     def _manual_bake_incremental(
@@ -780,24 +793,18 @@ class ImageProcessor:
     ) -> Tuple[List[np.ndarray], np.ndarray]:
         """(inpainted_masks, repaired_buffer) for the current lines, legacy spots and heal strokes.
 
-        Two stages, each keyed on input identity like the clone cache. Lines and search strokes fill
+        Two stages, each going on from its baseline. Lines and search strokes fill
         first with the score repair and structure-following hair inpaint on wide cores. Heal strokes
         then run in order on that clean buffer; strict stroke appends run only the new strokes."""
         searched = tuple(s for s in heal_strokes if is_search_stroke(s))
         heal_strokes = tuple(s for s in heal_strokes if not is_search_stroke(s))
-        cached_lined = self._manual_inc_lined
-        lines_hit = (
-            cached_lined is not None
-            and self._manual_inc_img is img
-            and self._manual_inc_lines == lines
-            and self._manual_inc_searched == searched
-            and self._manual_inc_threshold == threshold
-        )
-        if lines_hit and cached_lined is not None:
-            masks, lined = self._manual_inc_masks, cached_lined
-        else:
-            painted, hair = self._search_score(searched, *gate, img.shape[:2]) if searched else (None, None)
-            scores = [s for s in (painted, lines_to_score(img, list(lines), threshold)) if s is not None]
+        fill = (lines, searched, threshold)
+        painted, baked = self._heals.get(img)
+        filled, done = painted or (None, ())
+        masks, lined, out = baked or ([], img, img)
+        if filled != fill:
+            found, hair = self._search_score(searched, *gate, img.shape[:2]) if searched else (None, None)
+            scores = [s for s in (found, lines_to_score(img, list(lines), threshold)) if s is not None]
             score = np.minimum(*scores) if len(scores) == 2 else (scores[0] if scores else None)
             # floor=False: a scratch has lost emulsion and reads brighter than the film around
             # it, so its repair must be free to darken. Film-footprint supports: a line score
@@ -810,20 +817,11 @@ class ImageProcessor:
 
         # Legacy (nx, ny, size) spots run as one-point strokes, ahead of the strokes.
         ordered = tuple(([[nx, ny]], size, 0.0, 0.0) for nx, ny, size in dust_spots) + heal_strokes
-        done = self._manual_inc_heal_strokes
-        if lines_hit and self._manual_inc_out is not None and ordered[: len(done)] == done:
-            out = self._manual_inc_out if len(ordered) == len(done) else apply_heal_strokes(self._manual_inc_out, ordered[len(done) :])
+        if filled == fill and ordered[: len(done)] == done:
+            out = out if len(ordered) == len(done) else apply_heal_strokes(out, ordered[len(done) :])
         else:
             out = apply_heal_strokes(lined, ordered) if ordered else lined
-
-        self._manual_inc_img = img
-        self._manual_inc_lines = lines
-        self._manual_inc_searched = searched
-        self._manual_inc_threshold = threshold
-        self._manual_inc_masks = masks
-        self._manual_inc_lined = lined
-        self._manual_inc_heal_strokes = ordered
-        self._manual_inc_out = out
+        self._heals.put(img, (fill, ordered), (masks, lined, out))
         return masks, out
 
     @staticmethod
@@ -929,7 +927,7 @@ class ImageProcessor:
         auto_hash, repair_hash, base_hash = _bake_keys(source_hash, settings, settings.process.demosaic_preview, ir_buffer is not None)
 
         # Bake the IR correction before detection so meters/stats see the corrected buffer.
-        # Gated: the bake caches are single-slot and the export prefetch bakes on a helper thread.
+        # Gated: the bake caches hold one frame and the export prefetch bakes on a helper thread.
         want_ir = settings.retouch.ir_dust_remove and ir_buffer is not None and not self._is_flat(settings)
         with self._prepare_gate:
             timing.lap("wait for prefetch")
@@ -2675,7 +2673,16 @@ class ImageProcessor:
         self._source_cache_key = None
         self._source_cache_value = None
         self._precorrect_cache.clear()
-        for cache in (self._hair_cache, self._ir_recon_cache, self._luma_cache, self._manual_cache):
+        for cache in (
+            self._retouch_detect_cache,
+            self._ir_ratio_cache,
+            self._hair_cache,
+            self._ir_recon_cache,
+            self._luma_cache,
+            self._manual_cache,
+            self._heals,
+            self._clones,
+        ):
             cache.drop_older()
         self._prepare_slot = None
 
