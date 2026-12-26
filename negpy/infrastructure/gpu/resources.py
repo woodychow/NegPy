@@ -1,5 +1,6 @@
 import threading
-from typing import Optional
+from collections import deque
+from typing import Any, Optional
 
 import numpy as np
 from negpy.kernel.image.logic import rgb_to_rgba_into, rgba_to_rgb_into
@@ -240,6 +241,72 @@ class GPUTexture:
                     setattr(self, attr, None)
             self._region_staging_size = 0
             self._rgba_scratch = None
+
+
+class UploadRing:
+    """Mapped buffers, used in turn, that RGB frames are padded straight into on their way to a texture.
+
+    ``GPUTexture.upload`` pads into host memory, which the driver then copies once more. With ``slots``
+    uploads in flight the next one waits for the oldest."""
+
+    def __init__(self, slots: int, width: int, height: int) -> None:
+        self._size = self._row_bytes(width) * height
+        self._slots = slots
+        self._buffers: deque = deque()
+        self._mapped: Any = None
+
+    @staticmethod
+    def _row_bytes(width: int) -> int:
+        return (width * 16 + 255) & ~255
+
+    def wait(self) -> None:
+        """Maps the next upload's buffer, once the GPU has taken what it held."""
+        gpu = GPUDevice.get()
+        if not gpu.device or self._mapped is not None:
+            return
+        if len(self._buffers) < self._slots:
+            usage = wgpu.BufferUsage.MAP_WRITE | wgpu.BufferUsage.COPY_SRC
+            buffer: Any = gpu.device.create_buffer(size=self._size, usage=usage, mapped_at_creation=True)
+        else:
+            buffer = self._buffers.popleft()
+            buffer.map_sync(wgpu.MapMode.WRITE)
+        self._buffers.append(buffer)
+        self._mapped = buffer
+
+    def _unmap(self) -> None:
+        if self._mapped is not None:
+            self._mapped.unmap()
+            self._mapped = None
+
+    def upload(self, texture: GPUTexture, data: np.ndarray) -> None:
+        """As ``texture.upload(data)``; ``data`` is float32 RGB, at most ``width`` x ``height``."""
+        gpu = GPUDevice.get()
+        if not gpu.device:
+            return
+        h, w = data.shape[:2]
+        row = self._row_bytes(w)
+        self.wait()
+        buffer = self._mapped
+        try:
+            rows = np.frombuffer(buffer._experimental_get_mapped_range(0, row * h), dtype=np.float32).reshape(h, row // 16, 4)
+            rgb_to_rgba_into(data, rows)
+        finally:
+            self._unmap()
+        enc = gpu.device.create_command_encoder()
+        enc.copy_buffer_to_texture({"buffer": buffer, "bytes_per_row": row, "rows_per_image": h}, {"texture": texture.texture}, (w, h, 1))
+        gpu.device.queue.submit([enc.finish()])
+
+    def release(self) -> None:
+        """Frees the buffers; the next upload makes new ones."""
+        self._unmap()
+        while self._buffers:
+            self._buffers.pop().destroy()
+
+    def __enter__(self) -> "UploadRing":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
 
 
 class RgbFrame(GPUTexture):

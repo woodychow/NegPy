@@ -8,6 +8,7 @@ import pytest
 from negpy.domain.models import WorkspaceConfig
 from negpy.features.process.models import ProcessMode
 from negpy.infrastructure.gpu.device import GPUDevice
+from negpy.services.rendering import gpu_engine
 from negpy.services.rendering.gpu_engine import GPUEngine
 
 pytestmark = pytest.mark.skipif(not GPUDevice.get().is_available, reason="GPU not available")
@@ -115,11 +116,47 @@ def test_a_neutral_axis_the_tiles_did_not_find_is_not_reported(engine, img, monk
 
 
 def test_locked_levels_build_no_meter_grid_for_a_readout(engine, img, monkeypatch):
-    from negpy.services.rendering import gpu_engine
-
     calls, real = [], gpu_engine.prefilter_log_grid
     monkeypatch.setattr(gpu_engine, "prefilter_log_grid", lambda *a, **k: calls.append(1) or real(*a, **k))
     locked = {"locked_floors": (-2.0, -2.1, -2.2), "locked_ceils": (-0.3, -0.5, -0.8), "use_luma_average": True, "use_color_average": True}
     still = {"auto_exposure": False, "auto_normalize_contrast": False, "cast_removal_strength": 0.0}
     _, metrics = _tiled(engine, img, _config(process=locked, exposure=still))
     assert len(calls) == 1 and metrics["density_above_base"] is not None
+
+
+@pytest.mark.parametrize("bounded", [True, False])
+def test_the_reference_pass_is_read_back_after_the_meters_and_before_the_tiles(engine, img, monkeypatch, bounded):
+    order = []
+
+    def track(owner, name, label):
+        real = getattr(owner, name)
+        monkeypatch.setattr(owner, name, lambda *a, **k: (order.append(label), real(*a, **k))[1])
+
+    track(gpu_engine, "measure_anchor_from_log", "meter")
+    for name in ("_readback_metrics", "_readback_clahe_cdf"):
+        track(engine, name, name)
+    track(engine, "_submit_readback", "tile")
+    _, metrics = _tiled(engine, img, _config(), memory_bounded=bounded)
+    assert order[:5] == ["meter", "meter", "_readback_metrics", "_readback_clahe_cdf", "tile"]
+    assert set(order[4:]) == {"tile"}
+    assert isinstance(metrics["normalized_log"], np.ndarray) is bounded
+
+
+def test_a_bounded_render_copies_the_normalized_log_before_its_texture_goes(engine, img):
+    got = _tiled(engine, img, _config(), memory_bounded=True)[1]["normalized_log"]
+    want = _tiled(engine, img, _config(), memory_bounded=False)[1]["normalized_log"].readback()[:, :, :3]
+    assert want.any()
+    np.testing.assert_array_equal(got, want)
+
+
+def test_a_late_readback_reports_what_a_direct_one_does(engine, img):
+    config, late = _config(lab={"sharpen": 0.5, "sharpen_auto_masking": True}), []
+    _, want = engine.process_to_texture(img, config)
+    _, got = engine.process_to_texture(img, config, deferred=late)
+    scopes = want.keys() - got.keys()
+    assert {"histogram_raw", "histogram_density", "waveform", "vectorscope", "histogram_color", "auto_masking"} <= scopes
+    assert len(late) == 1
+    late[0]()
+    assert got.keys() == want.keys()
+    for name in scopes | {"uv_grid"}:
+        np.testing.assert_array_equal(got[name], want[name])

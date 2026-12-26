@@ -153,7 +153,8 @@ fn display_decode<'py>(
     })
 }
 
-/// `rgb_to_rgba_into(src, dst)`: the first three channels of `src` into the HxWx4 `dst`, alpha 1.
+/// `rgb_to_rgba_into(src, dst)`: the first three channels of `src` into the first W columns of the
+/// RGBA `dst`, alpha 1. The columns past them keep their values.
 #[pyfunction]
 fn rgb_to_rgba_into(
     py: Python<'_>,
@@ -161,20 +162,24 @@ fn rgb_to_rgba_into(
     mut dst: PyReadwriteArray3<'_, f32>,
 ) -> PyResult<()> {
     let (s, mut d) = (src.as_array(), dst.as_array_mut());
-    if s.dim().0 != d.dim().0 || s.dim().1 != d.dim().1 || s.dim().2 < 3 || d.dim().2 != 4 {
-        return Err(PyValueError::new_err("needs HxWx3 into HxWx4"));
+    if s.dim().0 != d.dim().0 || s.dim().1 > d.dim().1 || s.dim().2 < 3 || d.dim().2 != 4 {
+        return Err(PyValueError::new_err(
+            "needs HxWx3 into an HxWx4 at least as wide",
+        ));
     }
-    let cn = s.dim().2;
+    let (cn, stride) = (s.dim().2, d.dim().1);
     let dst = d
         .as_slice_mut()
         .ok_or_else(|| PyValueError::new_err("needs a contiguous destination"))?;
-    if let Some(src) = s.as_slice() {
+    if let Some(src) = s.as_slice().filter(|_| s.dim().1 == stride) {
         super::detach(py, dst.len(), || convert::rgb_to_rgba(src, cn, dst));
         return Ok(());
     }
     let rows: Option<Vec<&[f32]>> = s.outer_iter().map(|row| row.to_slice()).collect();
     let rows = rows.ok_or_else(|| PyValueError::new_err("needs contiguous rows"))?;
-    super::detach(py, dst.len(), || convert::rgb_to_rgba_rows(&rows, cn, dst));
+    super::detach(py, dst.len(), || {
+        convert::rgb_to_rgba_rows(&rows, cn, dst, stride)
+    });
     Ok(())
 }
 

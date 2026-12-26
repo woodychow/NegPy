@@ -171,16 +171,17 @@ pub fn rgb_to_rgba(src: &[f32], cn: usize, dst: &mut [f32]) {
 }
 
 /// `rgb_to_rgba` of an image given as its rows, each `cn` channels wide: a view cut out of a
-/// larger frame has contiguous rows and is not one slice.
-pub fn rgb_to_rgba_rows(rows: &[&[f32]], cn: usize, dst: &mut [f32]) {
+/// larger frame has contiguous rows and is not one slice. A row of `dst` is `stride` pixels, at
+/// least as wide as the image; the rest of it keeps its values.
+pub fn rgb_to_rgba_rows(rows: &[&[f32]], cn: usize, dst: &mut [f32], stride: usize) {
     let Some(width) = rows.first().map(|r| r.len() / cn).filter(|&w| w > 0) else {
         return;
     };
     let per = (BLOCK / width).max(1);
-    dst.par_chunks_mut(4 * width * per)
+    dst.par_chunks_mut(4 * stride * per)
         .zip(rows.par_chunks(per))
         .for_each(|(d, rows)| {
-            for (d, s) in d.chunks_exact_mut(4 * width).zip(rows) {
+            for (d, s) in d.chunks_exact_mut(4 * stride).zip(rows) {
                 rgb_to_rgba_run(s, cn, d);
             }
         });

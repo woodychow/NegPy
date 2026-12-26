@@ -119,7 +119,7 @@ from negpy.features.process.path import RenderPath, is_mono, render_path
 from negpy.features.toning.logic import toned_black
 from negpy.features.toning.processor import compensated_black
 from negpy.infrastructure.gpu.device import GPUDevice
-from negpy.infrastructure.gpu.resources import GPUBuffer, GPUTexture, RgbFrame
+from negpy.infrastructure.gpu.resources import GPUBuffer, GPUTexture, RgbFrame, UploadRing
 from negpy.infrastructure.gpu.shader_loader import ShaderLoader
 from negpy.kernel.image.logic import apply_geometry_orientation, rgba_to_rgb_into, working_oetf_decode
 from negpy.kernel.system.config import APP_CONFIG
@@ -178,8 +178,8 @@ TILE_SIZE = 2048
 # APUs) have ample real VRAM and don't need -- or want -- the export slowed down for it.
 TILE_SIZE_LOW_VRAM = 1024
 TILE_HALO = 32
-# Tiles submitted before the oldest is read back, for TILE_SIZE and for TILE_SIZE_LOW_VRAM. They
-# share the pooled textures; each holds a readback buffer.
+# Tiles the GPU may be behind by, for TILE_SIZE and for TILE_SIZE_LOW_VRAM. They share the pooled
+# textures; each holds a readback buffer if it is read back.
 TILES_IN_FLIGHT = 2
 SMALL_TILES_IN_FLIGHT = 4
 # The largest tiled frame kept on the GPU: an HQ preview at the size integrated GPUs are capped to,
@@ -470,8 +470,6 @@ class GPUEngine:
         self._tex_cache: Dict[Tuple[int, int, int, str], GPUTexture] = {}
         # Print-stock LUTs by key, outside the pool: a stock's LUT outlives the frames that use it.
         self._lut_textures: Dict[str, Tuple[Any, GPUTexture]] = {}
-        # By slot, one for each tile in flight (_submit_copy).
-        self._tile_markers: Dict[int, Any] = {}
         self._exposure_lut: Optional[PrintLut] = None
         self._tex_gen: Dict[Tuple[int, int, int, str], int] = {}
         self._render_gen: int = 0
@@ -866,6 +864,11 @@ class GPUEngine:
         # The texture the canvas samples now; a preview-size output is never written into it.
         displayed_output: Any = None,
         scope_lut: Optional[np.ndarray] = None,
+        # Takes `img` to the GPU; None = the texture's own upload.
+        uploads: Optional[UploadRing] = None,
+        # Takes the readback of the scopes instead of waiting for it: a call that fills `metrics` in,
+        # due before the next render.
+        deferred: Optional[list] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
         """
         Executes the full pipeline, returning a GPU texture and associated metrics.
@@ -892,6 +895,9 @@ class GPUEngine:
         if film_view:
             drawn_geometry = _film_geometry(settings.geometry)
             settings = replace(settings, finish=replace(settings.finish, vignette_stops=0.0))
+        if uploads is not None:
+            # Before the next source texture is made, so the oldest tile's memory can go first.
+            uploads.wait()
         source_tex = self._get_intermediate_texture(
             w,
             h,
@@ -905,7 +911,10 @@ class GPUEngine:
         )
         # Only upload if the source content has changed
         if source_hash is None or source_hash != self._current_source_hash:
-            source_tex.upload(img)
+            if uploads is None:
+                source_tex.upload(img)
+            else:
+                uploads.upload(source_tex, img)
             self._current_source_hash = source_hash
             start_stage = 0
         elif tiling_mode:
@@ -2045,7 +2054,7 @@ class GPUEngine:
         if not transfer and film_base is None and source_base_log is NOT_READ:
             del metrics["film_base_density"]
 
-        if not tiling_mode and readback_metrics:
+        def read_scopes() -> None:
             raw_metrics = self._readback_metrics(total_words=total_read_words, copy_queued=True)
             timing.lap("GPU wait/metrics readback")
             metrics["histogram_raw"] = raw_metrics[:_METRICS_HIST_WORDS].reshape((4, HISTOGRAM_BINS))
@@ -2102,6 +2111,9 @@ class GPUEngine:
                     .reshape((SCOPE_HUE_BINS, SCOPE_CHROMA_BINS))
                     .astype(np.float64)
                 )
+
+        if not tiling_mode and readback_metrics:
+            # While the GPU works.
             try:
                 uv_key = (
                     h,
@@ -2138,6 +2150,11 @@ class GPUEngine:
                     metrics["uv_grid"] = uv_grid
             except Exception as e:
                 logger.error(f"GPU Engine metrics error: {e}")
+            if deferred is None:
+                timing.lap("metrics")
+                read_scopes()
+            else:
+                deferred.append(read_scopes)
 
         self._last_settings = settings
         self._last_analysis_key = analysis_key
@@ -3078,23 +3095,25 @@ class GPUEngine:
         pass_enc.dispatch_workgroups((size[0] + 7) // 8, (size[1] + 7) // 8)
         pass_enc.end()
 
-    def _submit_copy(
-        self, tile: GPUTexture, origin: Tuple[int, int], frame: RgbFrame, at: Tuple[int, int], size: Tuple[int, int], slot: int
-    ) -> Any:
-        """Queues a copy of a tile's pixels into the frame, and hands back a buffer that maps once the tile is done."""
+    def _wait_for_gpu(self) -> None:
+        """Returns once the GPU has run all the work submitted so far."""
         device = self.gpu.device
         assert device is not None
-        # Not on_submitted_work_done: while one is pending, wgpu-py's poll thread waits for the whole
-        # queue, tiles submitted later included, and holds their submits up.
-        marker = self._tile_markers.get(slot)
-        if marker is None:
-            marker = device.create_buffer(size=4, usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ)
-            self._tile_markers[slot] = marker
+        # Not on_submitted_work_done: every call to it fails in wgpu-py 0.32.0, which nixpkgs ships.
+        marker = device.create_buffer(size=4, usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ)
         encoder = device.create_command_encoder()
-        self._run_uncached(encoder, "pack", [tile.view, frame.view], struct.pack("7I4x", *origin, *at, *size, frame.width), size)
         encoder.clear_buffer(marker)
         device.queue.submit([encoder.finish()])
-        return marker
+        marker.map_sync(wgpu.MapMode.READ)
+        marker.unmap()
+
+    def _submit_copy(self, tile: GPUTexture, origin: Tuple[int, int], frame: RgbFrame, at: Tuple[int, int], size: Tuple[int, int]) -> None:
+        """Queues a copy of a tile's pixels into the frame."""
+        device = self.gpu.device
+        assert device is not None
+        encoder = device.create_command_encoder()
+        self._run_uncached(encoder, "pack", [tile.view, frame.view], struct.pack("7I4x", *origin, *at, *size, frame.width), size)
+        device.queue.submit([encoder.finish()])
 
     def _place_on_paper(
         self,
@@ -3352,6 +3371,7 @@ class GPUEngine:
         # This render meters the whole frame for the tiles; the CLAHE CDF it leaves behind
         # is the one they share. Taken from here rather than from the last preview, which
         # may belong to another image or to settings the export has since moved past.
+        deferred: list = []
         with timing.step("reference pass"):
             _, metrics_ref = self.process_to_texture(
                 img_small,
@@ -3364,18 +3384,12 @@ class GPUEngine:
                 film_base=film_base,
                 source_base_log=source_base_log,
                 scope_lut=scope_lut,
+                deferred=deferred,
             )
 
-        global_cdfs = self._readback_clahe_cdf()
         # Every tile and global meter below takes the white the reference pass measured.
         settings = replace(settings, process=with_fade_white(settings.process, metrics_ref.get("fade_white")))
         settings = replace(settings, process=with_fade_crossover(settings.process, metrics_ref.get("fade_crossover")))
-
-        if transient_tiles:
-            normalized_log = metrics_ref.get("normalized_log")
-            if isinstance(normalized_log, GPUTexture):
-                metrics_ref["normalized_log"] = np.ascontiguousarray(normalized_log.readback()[:, :, :3])
-            self._release_texture_pool()
 
         rot = settings.geometry.rotation % 4
         w_rot, h_rot = (h, w) if rot in (1, 3) else (w, h)
@@ -3384,8 +3398,6 @@ class GPUEngine:
         crop_w, crop_h = x2 - x1, y2 - y1
 
         paper_w, paper_h, content_w, content_h, off_x, off_y, _ = self.layout_dims(settings, crop_w, crop_h, render_size_ref)
-        # Before the meters, which leave the GPU idle: the system takes a while to hand over this much memory.
-        frames = self._frame_buffers((crop_w, crop_h), (content_w, content_h), (paper_w, paper_h)) if to_texture else None
 
         # All global meters read the same downsample + scaled ROI; compute lazily once.
         ah, aw = img_rot.shape[:2]
@@ -3547,6 +3559,18 @@ class GPUEngine:
             global_diffusion = None if plane is None else (plane, (x1, y1, crop_w, crop_h))
             self._mask_tex_key = None
 
+        timing.lap("global bounds/setup")
+        # Only here, since the GPU finished the reference pass while the CPU metered.
+        for read in deferred:
+            read()
+        global_cdfs = self._readback_clahe_cdf()
+        if transient_tiles:
+            normalized_log = metrics_ref.get("normalized_log")
+            if isinstance(normalized_log, GPUTexture):
+                metrics_ref["normalized_log"] = np.ascontiguousarray(normalized_log.readback()[:, :, :3])
+            self._release_texture_pool()
+
+        frames = self._frame_buffers((crop_w, crop_h), (content_w, content_h), (paper_w, paper_h)) if to_texture else None
         full_source_res = np.empty((crop_h, crop_w, 3) if frames is None else (0, 0, 3), dtype=np.float32)
 
         # Defect repairs are baked into the source before the engine, so no stage here
@@ -3638,20 +3662,23 @@ class GPUEngine:
 
         # The queue serializes tile N's staging copy ahead of tile N+1's passes, so deferring
         # the map_sync is safe, and the GPU works on later tiles while this one is copied out.
-        # A frame kept on the GPU only waits here, which bounds the uploads in flight.
+        # A frame kept on the GPU reads nothing back; there the upload ring holds the tiles in flight down.
         pending: deque = deque()
 
         def resolve_oldest() -> None:
             p_handle, p_ty, p_tx, p_th, p_tw, p_oy, p_ox = pending.popleft()
-            if frames is not None:
-                p_handle.map_sync(wgpu.MapMode.READ)
-                p_handle.unmap()
-                return
             self._resolve_readback(p_handle, full_source_res[p_ty : p_ty + p_th, p_tx : p_tx + p_tw], (p_oy, p_ox))
+
+        def finish_tiles() -> None:
+            while pending:
+                resolve_oldest()
+            if frames is not None:
+                self._wait_for_gpu()
 
         pooled: list = []  # low VRAM: the tile_shapes the pool holds
         timing.lap("global bounds/setup")
-        with timing.step("tiles"):
+        # One buffer fewer than tiles in flight: it is free again once its copy ran, before its tile is done.
+        with timing.step("tiles"), UploadRing(max(1, in_flight - 1), widest, tallest) as uploads:
             for tile_index, (ty, tx) in enumerate(tiles):
                 tw, th = min(tile_size, crop_w - tx), min(tile_size, crop_h - ty)
                 top, bottom, left, right = windows[ty, tx]
@@ -3660,9 +3687,11 @@ class GPUEngine:
                 ox, oy = x1 + tx - ix1, y1 + ty - iy1
                 shapes = tile_shapes((ty, tx))
                 if low_vram and pooled and pooled[0] != shapes[0]:
-                    while pending:
-                        resolve_oldest()
+                    finish_tiles()
                     self._release_texture_pool()
+                    if not paddable:
+                        # The next shape may be as large; after padded tiles only slivers follow.
+                        uploads.release()
                 elif low_vram and pooled != shapes:
                     self._drop_sources()
                 pooled = shapes
@@ -3689,16 +3718,15 @@ class GPUEngine:
                     sabattier_sigma_override=sabattier_sigma,
                     diffusion_override=global_diffusion,
                     tile_padding=(left - ix1, top - iy1, ix2 - ix1, iy2 - iy1),
+                    uploads=uploads,
                 )
                 if frames is None:
-                    handle: Any = self._submit_readback(tile_res, slot=tile_index % in_flight)
+                    pending.append((self._submit_readback(tile_res, slot=tile_index % in_flight), ty, tx, th, tw, oy, ox))
+                    if len(pending) == in_flight:
+                        resolve_oldest()
                 else:
-                    handle = self._submit_copy(tile_res, (ox, oy), frames[0], (tx, ty), (tw, th), slot=tile_index % in_flight)
-                pending.append((handle, ty, tx, th, tw, oy, ox))
-                if len(pending) == in_flight:
-                    resolve_oldest()
-            while pending:
-                resolve_oldest()
+                    self._submit_copy(tile_res, (ox, oy), frames[0], (tx, ty), (tw, th))
+            finish_tiles()
             if low_vram:
                 self._release_texture_pool()
 
@@ -3777,7 +3805,6 @@ class GPUEngine:
         for staging in self._downsample_staging.values():
             staging[2].destroy()
         self._downsample_staging.clear()
-        self._tile_markers.clear()
         for buf in self._buffers.values():
             buf.destroy()
         self._buffers.clear()

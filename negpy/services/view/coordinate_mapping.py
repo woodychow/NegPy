@@ -38,18 +38,18 @@ class CoordinateMapping:
         Generates UV map for geometric state (output pixel -> raw uv it samples), so it
         carries the same forward transforms as the image, distortion included.
         """
-        u_raw, v_raw = np.meshgrid(
-            np.linspace(0, 1, rw_orig, dtype=np.float32),
-            np.linspace(0, 1, rh_orig, dtype=np.float32),
-        )
-        uv_grid = np.stack([u_raw, v_raw], axis=-1)
+        # A fine rotation only reads the corners.
+        rows, cols = (min(rh_orig, 2), min(rw_orig, 2)) if fine_rot != 0.0 else (rh_orig, rw_orig)
+        uv_grid = np.empty((rows, cols, 2), dtype=np.float32)
+        uv_grid[..., 0] = np.linspace(0, 1, cols, dtype=np.float32)
+        uv_grid[..., 1] = np.linspace(0, 1, rows, dtype=np.float32)[:, None]
 
         uv_grid = apply_geometry_orientation(uv_grid, rotation, flip_h, flip_v)
 
         if fine_rot != 0.0:
             # The grid is affine in pixel position, so the rotated grid is solved exactly. A
             # warpAffine fills the corner wedges with 0, which sends a click there to (0, 0).
-            h_r, w_r = uv_grid.shape[:2]
+            h_r, w_r = (rw_orig, rh_orig) if rotation % 2 else (rh_orig, rw_orig)
             m_inv = _invert_affine(negpy_core.rotation_matrix((w_r / 2.0, h_r / 2.0), fine_rot, 1.0))
             o = uv_grid[0, 0].astype(np.float64)
             du = (uv_grid[0, -1] - o) / max(w_r - 1, 1)

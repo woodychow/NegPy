@@ -9,12 +9,11 @@ from unittest.mock import MagicMock, patch
 import negpy_core
 import numpy as np
 import pytest
-import wgpu
 
 from negpy.desktop.workers.render import RenderTask, RenderWorker
 from negpy.domain.models import WorkspaceConfig
 from negpy.infrastructure.gpu.device import GPUDevice
-from negpy.infrastructure.gpu.resources import GPUTexture, RgbFrame
+from negpy.infrastructure.gpu.resources import GPUTexture, RgbFrame, UploadRing
 from negpy.kernel.system.config import APP_CONFIG
 from negpy.services.rendering import gpu_engine
 from negpy.services.rendering.gpu_engine import GPUEngine
@@ -92,21 +91,79 @@ def test_a_later_render_leaves_the_shown_frame_alone_and_its_last_reference_free
 
 
 @needs_gpu
-def test_only_a_few_tiles_wait_on_the_gpu(engine):
-    waiting, most = set(), 0
+@pytest.mark.parametrize("to_texture", [True, False])
+def test_a_few_upload_buffers_serve_the_tiles_and_go_with_the_textures_of_unpadded_ones(engine, to_texture):
+    order = []
+    pool, ring = engine._release_texture_pool, UploadRing.release
+    with (
+        patch.object(engine, "_release_texture_pool", lambda *args: (order.append("textures"), pool(*args))),
+        patch.object(UploadRing, "release", lambda self: (order.append(len(self._buffers)), ring(self))),
+    ):
+        _render(engine, tiled_to_texture=to_texture)
+        assert order.count("textures") > 2
+        assert [step for step in order if step != "textures"] == [gpu_engine.SMALL_TILES_IN_FLIGHT - 1]
+        order.clear()
+        # Glow tiles are not padded to one shape.
+        _render(engine, replace(PLAIN, lab=replace(PLAIN.lab, glow_amount=0.3)), tiled_to_texture=to_texture)
+    held = [i for i, step in enumerate(order) if step != "textures"]
+    assert len(held) > 4 and all(order[i - 1] == "textures" for i in held)
+    assert max(order[i] for i in held) < gpu_engine.SMALL_TILES_IN_FLIGHT
 
-    def submit(self, *args, **kwargs):
-        nonlocal most
-        marker, token = original(self, *args, **kwargs), object()
-        waiting.add(token)
-        most = max(most, len(waiting))
-        return SimpleNamespace(map_sync=lambda mode: (marker.map_sync(mode), waiting.discard(token)), unmap=marker.unmap)
 
-    original = GPUEngine._submit_copy
-    with patch.object(GPUEngine, "_submit_copy", submit):
+@needs_gpu
+def test_a_tile_waits_for_its_upload_buffer_before_it_takes_a_source_texture(engine):
+    order = []
+    wait, texture = UploadRing.wait, engine._get_intermediate_texture
+
+    def take(*args):
+        if args[3] == "source":
+            order.append("source")
+        return texture(*args)
+
+    with (
+        patch.object(UploadRing, "wait", lambda self: (order.append("wait"), wait(self))),
+        patch.object(engine, "_get_intermediate_texture", take),
+        patch.object(engine, "_submit_copy", side_effect=lambda *args: order.append("tile")),
+    ):
         _render(engine, tiled_to_texture=True)
-    assert most == gpu_engine.SMALL_TILES_IN_FLIGHT
-    assert not waiting
+    tiles = order.count("tile")
+    # The reference pass has no ring; the upload's own wait finds the buffer mapped.
+    assert tiles > 1 and order == ["source"] + ["wait", "source", "wait", "tile"] * tiles
+
+
+@needs_gpu
+def test_the_gpu_is_done_with_the_tiles_before_their_textures_go(engine):
+    order = []
+    wait, release = engine._wait_for_gpu, engine._release_texture_pool
+    with (
+        patch.object(engine, "_wait_for_gpu", lambda: (order.append("wait"), wait())),
+        patch.object(engine, "_release_texture_pool", lambda *args: (order.append("release"), release(*args))),
+        patch.object(engine, "_submit_copy", side_effect=lambda *args: order.append("tile")),
+    ):
+        _render(engine, tiled_to_texture=True)
+    first, last = order.index("tile"), len(order) - 1 - order[::-1].index("tile")
+    assert order[last + 1 :] == ["wait", "release"]
+    assert all(order[i - 1] == "wait" for i, step in enumerate(order) if step == "release" and i > first)
+
+
+@needs_gpu
+def test_the_wait_for_the_gpu_maps_a_buffer_its_last_work_writes(engine):
+    engine._init_resources()
+    device, made, seen = engine.gpu.device, [], []
+    create = device.create_buffer
+
+    def marked(**kwargs):
+        buffer = create(**kwargs)
+        device.queue.write_buffer(buffer, 0, b"\x01" * 4)
+        device.queue.submit([])
+        buffer.map_sync = lambda mode, map_sync=buffer.map_sync: (map_sync(mode), seen.append(bytes(buffer.read_mapped())))
+        made.append(buffer)
+        return buffer
+
+    with patch.object(device, "create_buffer", marked):
+        engine._wait_for_gpu()
+    assert seen == [bytes(4)]
+    assert [buffer.map_state for buffer in made] == ["unmapped"]
 
 
 @needs_gpu
@@ -136,23 +193,6 @@ def test_a_frame_may_fill_a_buffer_up_to_its_limits(engine, name):
             assert (engine._frame_buffers(size, size, size) is not None) is kept
             # A crop shrunk onto a smaller paper has to fit too.
             assert (engine._frame_buffers(size, (42, 30), (42, 30)) is not None) is kept
-
-
-@needs_gpu
-def test_the_marker_of_a_tile_is_written_with_its_copy(engine):
-    engine._init_resources()
-    tile = GPUTexture(W, H)
-    tile.upload(IMG)
-    frame = RgbFrame(W, H)
-    copy = tile, (0, 0), frame, (0, 0), (W, H), 0
-    marker = engine._submit_copy(*copy)
-    engine.gpu.device.queue.write_buffer(marker, 0, b"\x01" * 4)
-    assert engine._submit_copy(*copy) is marker
-    marker.map_sync(wgpu.MapMode.READ)
-    try:
-        assert bytes(marker.read_mapped()) == bytes(4)
-    finally:
-        marker.unmap()
 
 
 @needs_gpu

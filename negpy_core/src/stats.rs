@@ -349,27 +349,52 @@ pub fn median_f64(values: &mut [f64]) -> f64 {
     (lo + hi) / 2.0
 }
 
+/// `keys` sorted ascending, a byte at a time from the lowest.
+fn radix_sort(mut keys: Vec<u32>) -> Vec<u32> {
+    let mut counts = [[0usize; 256]; 4];
+    for &k in &keys {
+        for (c, b) in counts.iter_mut().zip(k.to_le_bytes()) {
+            c[b as usize] += 1;
+        }
+    }
+    let mut out = vec![0u32; keys.len()];
+    for (byte, count) in counts.iter_mut().enumerate() {
+        // Every key has the same byte here, so the pass would only copy.
+        if count.contains(&keys.len()) {
+            continue;
+        }
+        let mut at = 0;
+        for c in count.iter_mut() {
+            at += std::mem::replace(c, at);
+        }
+        for &k in &keys {
+            let slot = &mut count[k.to_le_bytes()[byte] as usize];
+            out[*slot] = k;
+            *slot += 1;
+        }
+        std::mem::swap(&mut keys, &mut out);
+    }
+    keys
+}
+
 /// Each of three interleaved channels sorted ascending, NaN last, into `dst` interleaved the same
 /// way.
 pub fn sort_channels(src: &[f32], dst: &mut [f32]) {
-    use rayon::prelude::*;
     let pixels = src.as_chunks::<3>().0;
-    let sorted: Vec<Vec<f32>> = (0..3)
+    let sorted: Vec<Vec<u32>> = (0..3)
         .into_par_iter()
-        .map(|c| {
-            let mut v: Vec<f32> = pixels.par_iter().map(|p| p[c]).collect();
-            v.par_sort_unstable_by(|a, b| {
-                a.partial_cmp(b)
-                    .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
-            });
-            v
-        })
+        .map(|c| radix_sort(pixels.iter().map(|p| order_key(p[c])).collect()))
         .collect();
     dst.as_chunks_mut::<3>()
         .0
-        .par_iter_mut()
+        .par_chunks_mut(CHUNK)
         .enumerate()
-        .for_each(|(i, d)| *d = [sorted[0][i], sorted[1][i], sorted[2][i]]);
+        .for_each(|(i, d)| {
+            let run = |c: usize| sorted[c][i * CHUNK..].iter();
+            for (((d, &r), &g), &b) in d.iter_mut().zip(run(0)).zip(run(1)).zip(run(2)) {
+                *d = [from_key(r), from_key(g), from_key(b)];
+            }
+        });
 }
 
 #[cfg(test)]
