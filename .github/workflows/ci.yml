@@ -12,6 +12,9 @@ jobs:
   test:
     name: Test and Lint
     runs-on: ubuntu-latest
+    env:
+      # Lavapipe, Mesa's Vulkan on the CPU. Without this, wgpu takes Mesa's OpenGL.
+      WGPU_BACKEND_TYPE: Vulkan
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
@@ -43,7 +46,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libegl1 libxkbcommon-x11-0 libdbus-1-3 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xinerama0 libxcb-xfixes0 x11-utils libgl1
+          sudo apt-get install -y libegl1 libxkbcommon-x11-0 libdbus-1-3 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xinerama0 libxcb-xfixes0 x11-utils libgl1 mesa-vulkan-drivers
 
       - name: Install Dependencies
         # pieusb / plustek are pure Python (+ bundled libusb where needed); without
@@ -73,6 +76,10 @@ jobs:
             --ignore "invalid-assignment" \
             --ignore "invalid-parameter-default" \
             --ignore "call-non-callable"
+
+      - name: Check the GPU
+        # Without one, the GPU tests are skipped and the job still passes.
+        run: uv run python -c "from negpy.infrastructure.gpu.device import GPUDevice; print(GPUDevice.get().adapter.summary)"
 
       - name: Run Tests
         run: uv run pytest tests/ --cov=negpy --cov-report=term-missing --cov-report=xml
