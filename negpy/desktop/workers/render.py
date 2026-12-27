@@ -201,6 +201,8 @@ class RenderTask:
     turn_gen: int = 0
     # The canvas draws from the GPU, so an HQ frame need not come back to host memory.
     canvas_on_gpu: bool = False
+    # A drag frame's DragPicture, which this render fills for the canvas; echoed in metrics.
+    picture: Optional[Any] = None
 
 
 @dataclass(frozen=True)
@@ -506,7 +508,12 @@ class RenderWorker(QObject):
                         displayed_moved=task.displayed_moved,
                         scope_lut=task.scope_lut,
                         tiled_to_texture=task.canvas_on_gpu,
+                        on_output=None if task.picture is None else task.picture.draw,
                     )
+                    if task.picture is not None:
+                        task.picture.fetch()
+                        timing.lap("canvas picture")
+                metrics["drag_picture"] = task.picture
 
                 # CPU renders have no in-shader histogram; bin the float output here.
                 if task.readback_metrics and "histogram_raw" not in metrics and isinstance(result, np.ndarray):

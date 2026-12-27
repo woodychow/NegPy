@@ -688,6 +688,9 @@ class AppController(QObject):
     compare_changed = pyqtSignal(bool)
     compare_frame_ready = pyqtSignal()
     compare_render_starting = pyqtSignal(bool, bool)
+    drag_render_starting = pyqtSignal()  # the canvas answers with state.drag_picture
+    drag_render_due = pyqtSignal()  # before a queued one starts: the slider under the hand gives its newest value
+    drag_frame_landed = pyqtSignal()  # after image_updated, for a frame that brought its drag_picture
     compare_before_staged = pyqtSignal(bool)  # True when a GPU compare render overwrote the shared pool texture
     compare_hold_changed = pyqtSignal(bool)
     flat_output_changed = pyqtSignal(bool)
@@ -9275,6 +9278,11 @@ class AppController(QObject):
         moved = bool(identity) and identity[1].geometry != task.config.geometry
         if (shown, moved, self._pool_overwrites) != (task.displayed_output, task.displayed_moved, task.pool_stamp):
             task = replace(task, displayed_output=shown, displayed_moved=moved, pool_stamp=self._pool_overwrites)
+        if task.interactive and not (task.compare or task.rotation_view):
+            self.state.drag_picture = None
+            self.drag_render_starting.emit()
+            task = replace(task, picture=self.state.drag_picture)
+            self.state.drag_picture = None
         self.render_requested.emit(task)
 
     def _interactive_scopes(self) -> frozenset[str]:
@@ -11170,6 +11178,7 @@ class AppController(QObject):
     def _on_render_finished(self, _result: Any, metrics: Dict[str, Any]) -> None:
         self._is_rendering = False
         self._clear_busy_toast()
+        picture = metrics.pop("drag_picture", None)  # last_metrics would keep its bitmap
 
         if not isinstance(metrics.get("base_positive"), GPUTexture):
             # The CPU path turns the frame itself, so each angle needs a render, also the ones asked for meanwhile.
@@ -11321,10 +11330,16 @@ class AppController(QObject):
             self._paint_export_view()
         else:
             self.state.peek_frame = None
-            overlapped = AppController._starts_next_drag_frame(self, metrics)
+            if AppController._starts_next_drag_frame(self, metrics):
+                AppController._take_newest_value(self)
+                overlapped = AppController._starts_next_drag_frame(self, metrics)
             if overlapped:
                 self._dispatch_pending_render()
+            self.state.drag_picture = picture
             self.image_updated.emit()
+            self.state.drag_picture = None
+            if picture is not None:
+                self.drag_frame_landed.emit()
         self._schedule_export_view()
 
         # By reference, because display buffers are read-only downstream. After the repaint:
@@ -11378,6 +11393,14 @@ class AppController(QObject):
             and bool(metrics.get("interactive"))
             and not (self.state.compare_mode or self.state.compare_hold)
         )
+
+    def _take_newest_value(self) -> None:
+        """Have the queued frame of a drag show where the hand is now, not where it was when the frame was queued."""
+        self._is_rendering = True  # so that the newer frame takes its place in the queue
+        try:
+            self.drag_render_due.emit()
+        finally:
+            self._is_rendering = False
 
     def _measured_fade_white(self, metrics: Dict[str, Any]) -> Dict[str, Any]:
         """The fade white fields a render measured for a stale one (`resolve_fade_white`), to store

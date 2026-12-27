@@ -42,6 +42,7 @@ from negpy.desktop.view.widgets.collapsible import fit_pane
 from negpy.desktop.view.widgets.command_palette import CommandPalette
 from negpy.desktop.view.widgets.loading_overlay import LoadingOverlay
 from negpy.desktop.view.widgets.pinnable_dock import PinnableDockWidget
+from negpy.desktop.view.widgets.sliders import BaseSlider
 from negpy.domain.models import AspectRatio
 from negpy.infrastructure.gpu.resources import GPUTexture
 from negpy.kernel.image.logic import float_to_uint8
@@ -859,6 +860,9 @@ class MainWindow(QMainWindow):
         self.controller.printing_notes_requested.connect(self._save_printing_notes)
         self.controller.compare_frame_ready.connect(self.canvas.refresh_compare)
         self.controller.compare_render_starting.connect(self.canvas.preserve_gpu_edit)
+        self.controller.drag_render_starting.connect(self.canvas.offer_drag_picture)
+        self.controller.drag_render_due.connect(BaseSlider.emit_waiting)
+        self.controller.drag_frame_landed.connect(self.canvas.paint_drag_picture)
         self.controller.compare_before_staged.connect(self.canvas.stage_compare_before)
         self.controller.compare_changed.connect(lambda _on: self.canvas.refresh_compare())
         self.controller.compare_hold_changed.connect(lambda _on: self.canvas.overlay.on_compare_hold_changed())

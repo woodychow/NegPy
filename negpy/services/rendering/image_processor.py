@@ -890,11 +890,13 @@ class ImageProcessor:
         displayed_moved: bool = False,
         scope_lut: Optional[np.ndarray] = None,
         tiled_to_texture: bool = False,
+        on_output: Optional[Callable[[Any, Any], None]] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
         """Runs the pipeline; returns the result (ndarray or GPUTexture) and metrics. A tiled frame is an
         ndarray unless ``tiled_to_texture``, for a caller that shows it from the GPU. ``source_baked``:
         *img* already holds every source repair. ``skip_flatfield``: *img* is already flat-fielded.
         ``hold_meter``: mid-drag, a change of rotation, tilt, swing or distortion keeps the last readings.
+        ``on_output``: called with an untiled GPU texture and its content rect as soon as its passes are queued.
         ``gain_slices`` and ``source_orientation``: the ``slice_half`` cuts and the EXIF orientation
         of *img*, for the flat-field gain."""
         # Flat-field is a source pre-correction, before geometry and crop. Folding its token
@@ -1061,6 +1063,7 @@ class ImageProcessor:
                             displayed_output=displayed_output,
                             displayed_moved=displayed_moved,
                             scope_lut=scope_lut,
+                            on_output=on_output,
                         )
                 context.metrics.update(gpu_metrics)
                 return processed, context.metrics

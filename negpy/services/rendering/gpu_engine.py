@@ -5,7 +5,7 @@ import struct
 import time
 from collections import deque
 from dataclasses import replace
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 import negpy_core
 import numpy as np
@@ -860,6 +860,9 @@ class GPUEngine:
         displayed_output: Any = None,
         displayed_moved: bool = False,
         scope_lut: Optional[np.ndarray] = None,
+        # Called with the output texture and its content rect once the passes are queued, before the wait for
+        # the metrics, so that work it queues for the GPU runs during that wait.
+        on_output: Optional[Callable[[Any, Any], None]] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
         """
         Executes the full pipeline, returning a GPU texture and associated metrics.
@@ -2003,6 +2006,8 @@ class GPUEngine:
         tex_final = tex_output
 
         device.queue.submit([enc.finish()])
+        if on_output is not None:
+            on_output(tex_final, content_rect)
         timing.lap("record/submit passes")
         # The scan Parade's base: the roll's picked base, else this source's rebate read.
         read_base_log = None

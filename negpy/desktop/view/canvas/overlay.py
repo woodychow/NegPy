@@ -41,6 +41,7 @@ from negpy.desktop.view.styles.color_vision import palette_for
 from negpy.desktop.view.styles.templates import is_text_input_focused, with_alpha
 from negpy.desktop.view.styles.theme import THEME
 from negpy.desktop.view.widgets.stats import PIN_COLORS
+from negpy.domain.models import WorkspaceConfig
 from negpy.domain.types import LUMA_B, LUMA_G, LUMA_R
 from negpy.features.exposure.analysis import (
     clip_masks,
@@ -725,6 +726,7 @@ class CanvasOverlay(QWidget):
         self._late_paint.setInterval(_LATE_PAINT_MS)
         self._late_paint.timeout.connect(self.update)
         self._marks_painted = True
+        self._config_heard: Optional[WorkspaceConfig] = None
 
         self.setMouseTracking(True)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -1026,7 +1028,12 @@ class CanvasOverlay(QWidget):
     def on_config_updated(self) -> None:
         self._sync_tool_cursor()
         self._sync_heal_hover()
-        if self._marks_painted or self._marks_up():
+        gpu = getattr(self.parent(), "gpu_widget", None)
+        # In a slider's drag the next picture paints them all, and its new value alone moves none. A hand on the
+        # canvas can be moving one, and without a new config (a mask selected, marks hidden) no picture comes.
+        edited, self._config_heard = self.state.config is not self._config_heard, self.state.config
+        waits = edited and gpu is not None and gpu.shows_drag_picture() and not self.underMouse()
+        if not waits and (self._marks_painted or self._marks_up()):
             self._update_with_film()
         else:
             # A repaint of the whole canvas for nothing: the new picture brings its own.

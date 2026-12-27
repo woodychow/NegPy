@@ -8,7 +8,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 from PyQt6 import sip
-from PyQt6.QtCore import QEvent, QPointF, QRect, QRectF, Qt, QTimer
+from PyQt6.QtCore import QEvent, QObject, QPointF, QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPainterPath, QPolygonF
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QWidget
@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import QApplication, QWidget
 from negpy.desktop.controller import AppController
 from negpy.desktop.session import DesktopSessionManager, ToolMode
 from negpy.desktop.view.canvas import overlay as overlay_module
+from negpy.desktop.view.canvas.drag_picture import CanvasPainter, DragSurface
 from negpy.desktop.view.canvas.film_view import film_to_texture, film_view, print_film_scale
 from negpy.desktop.view.mac_menu_bar import MacMenuBar
 from negpy.desktop.view.main_window import _PANEL_FITS_TABS_KEY, MainWindow
@@ -29,7 +30,7 @@ from negpy.features.geometry.logic import carry_rect, fit_crop_to_photo, frame_t
 from negpy.features.geometry.models import GeometryConfig, with_auto_crop
 from negpy.features.local.models import LocalAdjustmentsConfig, LocalMask
 from negpy.infrastructure.gpu.device import GPUDevice
-from negpy.infrastructure.gpu.resources import RgbFrame
+from negpy.infrastructure.gpu.resources import GPUTexture, RgbFrame
 from negpy.infrastructure.storage.repository import StorageRepository
 from negpy.kernel.system.config import APP_CONFIG
 from negpy.services.rendering import gpu_engine, image_processor
@@ -1982,10 +1983,13 @@ def test_a_layout_from_before_the_tab_row_grew_opens_with_every_tab_once(qapp, t
             _shut(run)
 
 
-@pytest.fixture
-def print_drag(app, monkeypatch):
-    """Print Density under the hand, its last picture on screen. Gives a step of the drag."""
+@pytest.fixture(params=["render thread", "canvas"])
+def print_drag(app, monkeypatch, request):
+    """Print Density under the hand, its last picture on screen. Gives a step of the drag. Its pictures are drawn by
+    the render thread, or by the canvas as where the render thread cannot."""
     app.open()
+    if request.param == "canvas":
+        monkeypatch.setattr(app.canvas.gpu_widget, "drag_picture", lambda: None)
     gpu, slider = app.canvas.gpu_widget, app.win.findChildren(ToneSidebar)[0].density_slider
     monkeypatch.setattr(app.overlay, "_late_paint", QTimer(interval=60_000, singleShot=True))  # a slow GPU sets it off
     shown = []
@@ -2019,10 +2023,13 @@ def test_a_print_drag_paints_the_canvas_once_for_each_picture(app, print_drag, m
 
 
 def test_the_canvas_reuses_the_memory_of_its_bitmaps(app, print_drag):
-    first, second = print_drag(1.0), print_drag(1.1)
+    """Two of them take turns, or three once a frame came while the one before it was still on its way."""
+    first = print_drag(1.0)
     kept = first.copy()
+    second = print_drag(1.1)
     assert first is not second and (first != second).any()
-    assert print_drag(1.2) is first and print_drag(1.3) is second
+    bitmaps = [first, second, *(print_drag(value) for value in (1.2, 1.3, 1.4, 1.5))]
+    assert all(a is not b for a, b in zip(bitmaps, bitmaps[1:])) and len({id(bitmap) for bitmap in bitmaps}) <= 3
     np.testing.assert_array_equal(print_drag(1.0), kept)
     assert (kept[..., 3] == 255).all()
     assert not app.canvas.gpu_widget.canvas._subwidget._last_image[0].hasAlphaChannel(), "Qt copies it without blending"
@@ -2052,6 +2059,332 @@ def test_a_new_picture_raises_the_overlay_only_from_below(app, print_drag, monke
     assert app.canvas.children()[-3:] == [app.overlay, app.canvas.navigator, app.canvas.analysis_plate]
 
 
+on_the_render_thread = pytest.mark.parametrize("print_drag", ["render thread"], indirect=True)
+
+
+def _own_draw(gpu) -> np.ndarray:
+    gpu._draw_now()
+    return gpu.canvas._subwidget._last_image[1].copy()
+
+
+def _drawn_ahead(gpu, texture=None):
+    """The picture of a render that ends now, with the texture on screen or another one of its size."""
+    picture = gpu.drag_picture()
+    picture.draw(texture or gpu._current_texture, gpu.after_content_rect)
+    picture.fetch()
+    assert picture.bitmap is not None
+    return picture
+
+
+@on_the_render_thread
+@pytest.mark.parametrize("zoom, pan, border", [(1.0, (0.0, 0.0), 0.0), (2.3, (0.07, -0.03), 0.0), (0.6, (0.0, 0.0), 0.4)])
+def test_the_render_thread_draws_what_the_canvas_would(app, print_drag, zoom, pan, border):
+    gpu = app.canvas.gpu_widget
+    app.ctl.apply_config(replace(app.state.config, finish=FinishConfig(border_size=border)), persist=False)
+    app.canvas.set_zoom(zoom)
+    gpu.set_transform(gpu.zoom, *pan)
+    app.settle()
+    print_drag(1.0)
+    try:
+        for value, width in ((1.1, 1300), (1.2, 1300), (1.3, 1207), (1.4, 1364)):
+            app.win.resize(width, 800)
+            app.settle()
+            before = gpu._drag_pictures
+            picture = print_drag(value).copy()
+            assert gpu._drag_pictures > before and picture[..., :3].std() > 5
+            assert picture.shape[1::-1] == gpu.canvas._subwidget.get_physical_size()
+            np.testing.assert_array_equal(picture, _own_draw(gpu))
+    finally:
+        app.win.resize(1300, 800)
+        app.settle()
+
+
+@on_the_render_thread
+def test_the_photo_lands_with_the_histogram(app, print_drag, monkeypatch):
+    """No draw of the canvas's own in between, and the picture is there when the panels hear of the render."""
+    gpu, landed = app.canvas.gpu_widget, []
+    monkeypatch.setattr(gpu.canvas, "request_draw", lambda *_: pytest.fail("the canvas drew a drag frame itself"))
+    seen = lambda: landed.append((gpu._bitmap_memory(), gpu.picture_coming()))  # noqa: E731
+    app.ctl.image_updated.connect(seen)
+    try:
+        first, second = print_drag(1.0), print_drag(1.1)
+    finally:
+        app.ctl.image_updated.disconnect(seen)
+        monkeypatch.undo()
+    assert [bitmap is there for (bitmap, _), there in zip(landed, (first, second), strict=True)] == [True, True]
+    assert not any(coming for _, coming in landed)
+
+
+@on_the_render_thread
+def test_the_window_is_painted_when_the_frame_lands(app, print_drag):
+    """Once, with the photo and the panels in it, and not a screen refresh later."""
+    gpu, painted, landed = app.canvas.gpu_widget, [], []
+    sub = gpu.canvas._subwidget
+
+    class Paints(QObject):
+        def eventFilter(self, _obj, event) -> bool:
+            if event.type() == QEvent.Type.Paint:
+                painted.append(gpu._bitmap_memory())
+            return False
+
+    paints, updated = Paints(), []
+    sub.installEventFilter(paints)
+    on_update = lambda: updated.append(len(painted))  # noqa: E731
+    on_landed = lambda: landed.append((updated[-1], list(painted)))  # noqa: E731
+    app.ctl.image_updated.connect(on_update)
+    app.ctl.drag_frame_landed.connect(on_landed)
+    try:
+        first = print_drag(1.0)
+        app.ctl.request_render()
+        app.settle()
+    finally:
+        sub.removeEventFilter(paints)
+        app.ctl.image_updated.disconnect(on_update)
+        app.ctl.drag_frame_landed.disconnect(on_landed)
+    assert len(landed) == 1 < len(updated), "a frame that is no drag's waits for the refresh"
+    before, bitmaps = landed[0]
+    assert len(bitmaps) == before + 1 and bitmaps[-1] is first
+    gpu.paint_drag_picture()
+    assert not gpu._drag_picture_unpainted
+
+
+@pytest.mark.parametrize("moved", [True, False])
+def test_a_queued_frame_takes_the_value_under_the_hand(app, print_drag, moved):
+    slider, tasks = app.win.findChildren(ToneSidebar)[0].density_slider, []
+    print_drag(1.0)
+    app.settle()
+    app.ctl.render_requested.connect(tasks.append)
+    try:
+        for value in (1.1, 1.2):  # one on its way, one queued behind it
+            slider.slider.setValue(slider._to_int(value))
+            slider.max_wait.stop()
+            slider._on_max_wait()
+        if moved:
+            slider.slider.setValue(slider._to_int(1.3))
+            slider.max_wait.start(60_000)
+        slider.timer.start(60_000)
+        assert len(tasks) == 1 and app.ctl._pending_render_task is not None
+        _until(lambda: len(tasks) == 2 and not app.ctl._is_rendering, "both are rendered")
+        first, second = (task.config.exposure.density for task in tasks)
+        assert second - first == pytest.approx(0.2 if moved else 0.1)
+        assert not slider.max_wait.isActive() and app.ctl._pending_render_task is None
+    finally:
+        app.ctl.render_requested.disconnect(tasks.append)
+        slider.timer.stop()
+        slider.max_wait.stop()
+        slider._on_trailing()
+        app.settle()
+
+
+def _narrower(app) -> None:
+    app.win.resize(1200, 800)
+    QApplication.processEvents()
+
+
+_VIEW_CHANGES = {
+    "none": lambda app: None,
+    "zoom": lambda app: app.canvas.gpu_widget.set_transform(1.5, 0.0, 0.0),
+    "pan": lambda app: app.canvas.gpu_widget.set_transform(app.canvas.gpu_widget.zoom, 0.1, 0.0),
+    "background": lambda app: app.canvas.gpu_widget.set_background_color(0.8, 0.8, 0.8),
+    "display profile": lambda app: app.canvas.gpu_widget._upload_display_lut(),
+    "turn": lambda app: app.canvas.gpu_widget.turn_to(3.0),
+    "size": _narrower,
+    "baseline": lambda app: setattr(app.canvas, "_compare_awaiting_edit", True),
+    "film": lambda app: app.canvas._set_film(film_view(app.state.config.geometry, (400, 600))),
+    "hidden": lambda app: app.canvas.gpu_widget.hide(),
+}
+
+
+@on_the_render_thread
+@pytest.mark.parametrize("change", _VIEW_CHANGES)
+def test_a_picture_of_an_older_view_is_not_shown(app, print_drag, monkeypatch, change):
+    gpu, asked, painted = app.canvas.gpu_widget, [], []
+    print_drag(1.0)
+    bg, film = gpu._bg, app.canvas.film
+    picture, before = _drawn_ahead(gpu), gpu._drag_pictures
+    _VIEW_CHANGES[change](app)
+    with monkeypatch.context() as mp:
+        mp.setattr(gpu, "_draw_now", lambda: None)
+        mp.setattr(gpu.canvas, "request_draw", lambda *_: asked.append(1))
+        mp.setattr(gpu.canvas._subwidget, "_rc_request_paint", lambda: painted.append(1))
+        gpu._draw_asked = True  # of a draw before this one
+        gpu.update_texture(gpu._current_texture, gpu.after_content_rect, picture)
+        assert (bool(painted), gpu._draw_asked) == ((True, False) if change == "none" else (False, True))
+    try:
+        assert (gpu._drag_pictures > before) is (change == "none") and bool(asked) is (change != "none")
+        assert (gpu._bitmap_memory() is picture.bitmap) is (change == "none")
+        assert change == "none" or any(picture.bitmap is spare for spare in gpu._spare_bitmaps), "its memory is kept"
+    finally:
+        app.canvas._compare_awaiting_edit = False
+        app.canvas._set_film(film)
+        gpu.end_turn()
+        gpu.set_shown_rotation(gpu._shown_angle, gpu._pivot)
+        gpu.set_background_color(*bg)
+        gpu.show()
+        app.win.resize(1300, 800)
+        QApplication.processEvents()
+
+
+@on_the_render_thread
+@pytest.mark.parametrize("change", ["baseline", "film", "hidden"])
+def test_the_canvas_offers_no_picture_where_none_can_be_shown(app, print_drag, change):
+    gpu, film = app.canvas.gpu_widget, app.canvas.film
+    print_drag(1.0)
+    assert gpu.drag_picture() is not None
+    _VIEW_CHANGES[change](app)
+    try:
+        assert gpu.drag_picture() is None
+    finally:
+        app.canvas._compare_awaiting_edit = False
+        app.canvas._set_film(film)
+        gpu.show()
+
+
+@on_the_render_thread
+def test_a_picture_of_another_texture_is_not_shown(app, print_drag):
+    gpu = app.canvas.gpu_widget
+    print_drag(1.0)
+    other = GPUTexture(*gpu.image_size)
+    other.upload(np.full((other.height, other.width, 3), 0.7, np.float32))
+    texture, picture, before = gpu._current_texture, _drawn_ahead(gpu, other), gpu._drag_pictures
+    gpu.update_texture(texture, gpu.after_content_rect, picture)
+    assert gpu._drag_pictures == before and gpu.picture_coming()
+
+
+@on_the_render_thread
+def test_a_draw_that_began_before_a_drag_picture_does_not_replace_it(app, print_drag):
+    gpu = app.canvas.gpu_widget
+    print_drag(1.0)
+    presented, sub = len(print_drag.shown), gpu.canvas._subwidget
+    other = GPUTexture(*gpu.image_size)
+    other.upload(np.full((other.height, other.width, 3), 0.7, np.float32))
+    picture, draw = _drawn_ahead(gpu, other), gpu._draw_frame
+
+    def the_picture_lands_after_the_draw_began() -> None:
+        draw()
+        sub._draw_frame = draw
+        gpu.update_texture(other, gpu.after_content_rect, picture)
+
+    gpu.canvas.request_draw(the_picture_lands_after_the_draw_began)
+    _until(lambda: len(print_drag.shown) >= presented + 2, "both arrive")
+    assert print_drag.shown[presented] is picture.bitmap and print_drag.shown[presented + 1] is picture.bitmap
+    np.testing.assert_array_equal(picture.bitmap, _own_draw(gpu))
+
+
+@on_the_render_thread
+@pytest.mark.parametrize("at", ["bind", "submit"])
+def test_a_draw_that_gives_up_leaves_the_last_picture(app, print_drag, monkeypatch, at):
+    """Its target still holds the last frame the canvas drew itself, from before the drag."""
+    gpu = app.canvas.gpu_widget
+    old = _own_draw(gpu)
+    last = print_drag(1.4).copy()
+    assert (last != old).any()
+    target, name = (CanvasPainter, "bind") if at == "bind" else (type(gpu.device.queue), "submit")
+    real, failed = getattr(target, name), []
+
+    def fails_once(*args):
+        if not failed:
+            failed.append(1)
+            raise RuntimeError("destroyed")
+        return real(*args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(target, name, fails_once)
+        np.testing.assert_array_equal(_own_draw(gpu), last)
+    assert failed
+    np.testing.assert_array_equal(_own_draw(gpu), last)
+
+
+@on_the_render_thread
+def test_marks_are_painted_once_for_each_picture_of_a_drag(app, print_drag, monkeypatch):
+    """The slider's new value moves no mark, so they wait for its picture. Under a hand on the canvas they do not."""
+    gpu, painted = app.canvas.gpu_widget, _painted(app, monkeypatch)
+    monkeypatch.setattr(app.overlay, "_marks_up", lambda: True)
+    print_drag(1.0)
+    QTest.qWait(30)
+    painted.clear()
+    for i in range(1, 5):
+        print_drag(1.0 + i / 10)
+        QTest.qWait(30)
+        assert len(painted) == i
+    app.overlay.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+    app.state.config = replace(app.state.config)
+    app.overlay.on_config_updated()
+    app.overlay.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+    QTest.qWait(30)
+    assert len(painted) == 5
+    app.overlay.on_config_updated()  # nothing edited: a mask selected
+    QTest.qWait(30)
+    assert len(painted) == 6
+    _own_draw(gpu)
+    QTest.qWait(30)
+    painted.clear()
+    app.overlay.on_config_updated()
+    QTest.qWait(30)
+    assert painted, "no drag, so no picture may come"
+
+
+@on_the_render_thread
+def test_a_render_never_draws_into_the_bitmap_on_screen(app, print_drag, monkeypatch):
+    """Also when the next render starts before the last picture is shown."""
+    gpu, offered, offer = app.canvas.gpu_widget, [], app.canvas.gpu_widget.drag_picture
+
+    def offers():
+        picture = offer()
+        assert picture is not None and (picture.memory is None or picture.memory is not gpu._bitmap_memory())
+        offered.append(picture)
+        return picture
+
+    monkeypatch.setattr(gpu, "drag_picture", offers)
+    slider = app.win.findChildren(ToneSidebar)[0].density_slider
+    for i in range(60):
+        slider.slider.setValue(slider._to_int(0.5 + 0.02 * (i % 40)))
+        QTest.qWait(4)
+        assert all(spare is not gpu._bitmap_memory() for spare in gpu._spare_bitmaps)
+    app.settle()
+    assert len(offered) > 8
+    assert len({id(bitmap) for bitmap in print_drag.shown[-8:]}) <= 3, "it reuses them"
+
+
+@on_the_render_thread
+@pytest.mark.parametrize("step", ["draw", "read"])
+def test_the_canvas_draws_a_frame_the_render_thread_could_not(app, print_drag, monkeypatch, step):
+    def fails(*_):
+        raise RuntimeError("device lost")
+
+    before, errors = app.canvas.gpu_widget._drag_pictures, []
+    monkeypatch.setattr(DragSurface, step, fails)
+    app.ctl.render_worker.error.connect(errors.append)
+    try:
+        first, second = print_drag(1.0).copy(), print_drag(1.2).copy()
+    finally:
+        app.ctl.render_worker.error.disconnect(errors.append)
+    assert not errors and (first != second).any() and app.canvas.gpu_widget._drag_pictures == before
+    assert not app.state.last_metrics.get("gpu_fallback")
+
+
+@on_the_render_thread
+def test_only_the_frames_of_a_drag_are_drawn_ahead(app, print_drag):
+    tasks = []
+    app.ctl.render_requested.connect(tasks.append)
+    try:
+        print_drag(1.0)
+        assert tasks and all(task.picture is not None for task in tasks if task.interactive)
+        assert app.state.drag_picture is None and "drag_picture" not in app.state.last_metrics
+        tasks.clear()
+        app.ctl.request_render()
+        app.settle()
+        assert tasks and all(task.picture is None for task in tasks)
+        tasks.clear()
+        app.slider.slider.setSliderDown(True)
+        app.turn(1.0, 4.0)
+        app.settle()
+        films = [task for task in tasks if task.rotation_view]
+        assert films and all(task.picture is None for task in films)
+    finally:
+        app.ctl.render_requested.disconnect(tasks.append)
+
+
 _MARKS = {
     "local_masks_shown": True,
     "compare_mode": True,
@@ -2072,26 +2405,55 @@ _MARKS = {
 }
 
 
-@pytest.mark.parametrize("mark", [None, "tool", "marks just gone", *_MARKS])
-def test_an_edit_repaints_the_canvas_at_once_only_under_marks(app, print_drag, monkeypatch, mark):
-    overlay, painted = app.overlay, []
+@pytest.mark.parametrize("dragging, edited", [(False, True), (True, True), (True, False)])
+def test_an_edit_repaints_the_canvas_at_once_only_under_marks(app, print_drag, monkeypatch, dragging, edited):
+    """With a drag's picture on screen the marks of an edit wait for the next one, and never longer than the late
+    paint. A mask selected, or marks switched on, edits nothing and brings no picture."""
+    overlay, gpu, painted = app.overlay, app.canvas.gpu_widget, []
     app.canvas.grab()
+    if dragging:
+        print_drag(1.0)
+    else:
+        _own_draw(gpu)
+    app.canvas.grab()
+    waits = gpu.shows_drag_picture() and edited  # no picture where the canvas draws a drag's frames itself
     assert not overlay._marks_up() and not overlay._marks_painted
     monkeypatch.setattr(overlay, "update", lambda *_: painted.append(1))
-    with monkeypatch.context() as patched:
-        if mark == "tool":
-            patched.setattr(overlay, "_tool_mode", ToolMode.WB_PICK)
-        elif mark == "marks just gone":
-            patched.setattr(overlay, "_marks_painted", True)
-        elif mark is not None:
-            patched.setattr(app.state, mark, _MARKS[mark])
+    for mark in (None, "tool", "marks just gone", *_MARKS):
+        painted.clear()
+        overlay._late_paint.stop()
+        with monkeypatch.context() as patched:
+            if mark == "tool":
+                patched.setattr(overlay, "_tool_mode", ToolMode.WB_PICK)
+            elif mark == "marks just gone":
+                patched.setattr(overlay, "_marks_painted", True)
+            elif mark is not None:
+                patched.setattr(app.state, mark, _MARKS[mark])
             if mark == "local_masks_shown":
                 masks = LocalAdjustmentsConfig(masks=(LocalMask(vertices=((0.1, 0.1), (0.9, 0.1), (0.5, 0.9))),))
                 patched.setattr(app.state, "config", replace(app.state.config, local=masks))
-        overlay.on_config_updated()
-    assert bool(painted) is (mark is not None)
-    assert overlay._late_paint.isActive() is (mark is None), "the next picture may not come"
+            overlay._config_heard = app.state.config
+            if edited:
+                patched.setattr(app.state, "config", replace(app.state.config))
+            overlay.on_config_updated()
+            assert overlay._config_heard is app.state.config
+        at_once = mark is not None and not waits
+        assert bool(painted) is at_once, mark
+        assert overlay._late_paint.isActive() is not at_once, f"{mark}: the next picture may not come"
     overlay._late_paint.stop()
+
+
+@on_the_render_thread
+def test_a_canvas_that_is_hidden_shows_no_drag_picture(app, print_drag):
+    """With the GPU switched off it draws no more, and the marks must not wait for it."""
+    gpu = app.canvas.gpu_widget
+    print_drag(1.0)
+    assert gpu.shows_drag_picture()
+    gpu.hide()
+    try:
+        assert not gpu.shows_drag_picture()
+    finally:
+        gpu.show()
 
 
 def test_without_marks_the_overlay_paints_nothing(app, print_drag):

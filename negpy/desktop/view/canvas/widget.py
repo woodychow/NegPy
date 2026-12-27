@@ -845,10 +845,7 @@ class ImageCanvas(QWidget):
             self._bitmap_photo = photo
             self.gpu_widget.show()
             self.gpu_widget.set_display_transform(color_space, monitor_icc_bytes, proof)
-            if content_rect is None:
-                self.gpu_widget.update_texture(buffer)
-            else:
-                self.gpu_widget.update_texture(buffer, content_rect)
+            self.gpu_widget.update_texture(buffer, content_rect, self.state.drag_picture)
             # The overlay paints at once, and a requested draw comes later: marks of one view over the picture of another.
             if stale_bitmap or swapped:
                 self.gpu_widget._draw_now()
@@ -987,6 +984,13 @@ class ImageCanvas(QWidget):
         """The edit on screen is in memory no compare render writes into: a clone, or an HQ frame."""
         buf = self._last_buffer
         return self._preserved_edit_tex is not None or (isinstance(buf, GPUTexture) and not buf.pooled)
+
+    def offer_drag_picture(self) -> None:
+        """Let the render that starts now draw its frame for this canvas."""
+        self.state.drag_picture = self.gpu_widget.drag_picture()
+
+    def paint_drag_picture(self) -> None:
+        self.gpu_widget.paint_drag_picture()
 
     def preserve_gpu_edit(
         self,

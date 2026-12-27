@@ -1,13 +1,15 @@
+import gc
 import time
 from unittest.mock import MagicMock
 
 import pytest
+from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QPointF, Qt
 from PyQt6.QtGui import QColor, QMouseEvent
 from PyQt6.QtTest import QTest
 
 from negpy.desktop.view.styles.theme import THEME
-from negpy.desktop.view.widgets.sliders import CYAN_TINT, CompactSlider, KelvinSlider, clone_slider
+from negpy.desktop.view.widgets.sliders import CYAN_TINT, BaseSlider, CompactSlider, KelvinSlider, clone_slider
 
 
 def _label_event(event_type, x: float, button=Qt.MouseButton.LeftButton, buttons=Qt.MouseButton.LeftButton):
@@ -166,6 +168,91 @@ def test_a_later_move_does_not_restart_the_max_wait(qapp):
 
     assert slider.max_wait.isActive()
     assert slider.max_wait.remainingTime() < 50
+
+
+@pytest.mark.parametrize(
+    "gap, frames", [(1000 / 60, 60), (1000 / 75, 75), (1000 / 120, 60), (1000 / 125, 62), (1000 / 144, 72), (1.0, 83), (25.0, 40)]
+)
+def test_a_drag_shows_the_newest_move(qapp, monkeypatch, gap, frames):
+    """Whatever the mouse's rate, a frame starts with the move that has just come, and not much more often than
+    the screen can use. The timers run on the test's own clock."""
+    from negpy.desktop.view.widgets import sliders
+
+    now, ends, seen = [100.0], {}, []
+    monkeypatch.setattr(sliders, "perf_counter", lambda: now[0])
+    slider = CompactSlider("Density", 0.0, 2.0, 0.0, precision=1000)
+
+    class Timer:
+        def __init__(self, name, fires):
+            self.name, self.fires = name, fires
+
+        def start(self, ms):
+            ends[self.name] = now[0] + ms / 1000
+
+        def stop(self):
+            ends.pop(self.name, None)
+
+        def isActive(self):
+            return self.name in ends
+
+    def run_to(t):
+        while ends and min(ends.values()) <= t:
+            name = min(ends, key=ends.get)
+            now[0] = max(now[0], ends.pop(name))
+            getattr(slider, name).fires()
+        now[0] = t
+
+    slider.timer, slider.max_wait = Timer("timer", slider._on_trailing), Timer("max_wait", slider._on_max_wait)
+    moved = [100.0]
+    slider.valueChanged.connect(lambda _value: seen.append((now[0] - moved[0]) * 1000))
+    for i in range(1, int(1000 / gap) + 1):
+        run_to(100 + i * gap / 1000)
+        moved[0] = now[0]
+        slider.slider.setValue(i % 1900 + 1)
+        run_to(now[0])
+    assert max(seen) < 0.01, "ms from the move to its frame"
+    assert len(seen) == pytest.approx(frames, abs=1)
+    moved[0] = now[0]
+    slider.slider.setValue(1950)
+    run_to(now[0] + 1)
+    assert not ends and seen[-1] <= 16.01, "the last move is shown too"
+
+
+def test_a_frame_that_starts_takes_the_waiting_value_once(qapp):
+    slider, other = CompactSlider("t", 0.0, 1.0, 0.0), CompactSlider("u", 0.0, 1.0, 0.0)
+    seen, others = [], []
+    slider.valueChanged.connect(seen.append)
+    other.valueChanged.connect(others.append)
+    other.slider.setValue(other._to_int(0.9))
+    other._on_max_wait()
+    slider.slider.setValue(slider._to_int(0.4))
+    BaseSlider.emit_waiting()
+    assert seen == [0.4] and not slider.max_wait.isActive()
+    BaseSlider.emit_waiting()
+    slider.timer.timeout.emit()
+    assert seen == [0.4] and others == [0.9], "no value is rendered twice"
+    slider.slider.setValue(slider._to_int(0.5))
+    slider.slider.sliderReleased.emit()
+    BaseSlider.emit_waiting()
+    assert seen == [0.4], "the commit renders the last value"
+
+
+def test_a_frame_starts_without_the_slider_that_is_gone(qapp):
+    slider = CompactSlider("t", 0.0, 1.0, 0.0)
+    slider.slider.setValue(slider._to_int(0.4))
+    del slider
+    gc.collect()
+    BaseSlider.emit_waiting()
+    assert BaseSlider._last_moved is not None and BaseSlider._last_moved() is None
+
+
+def test_a_frame_starts_without_the_slider_qt_has_deleted(qapp):
+    slider, seen = CompactSlider("t", 0.0, 1.0, 0.0), []
+    slider.valueChanged.connect(seen.append)
+    slider.slider.setValue(slider._to_int(0.4))
+    sip.delete(slider)
+    BaseSlider.emit_waiting()
+    assert not seen
 
 
 def test_a_max_wait_frame_does_not_leak_into_the_next_gesture(qapp):
@@ -683,7 +770,7 @@ def test_a_slider_rejects_a_scale_that_collapses_its_track(qapp):
 
 def test_first_drag_step_arms_zero_delay_and_skips_redundant_label_qss(qapp, monkeypatch):
     from negpy.desktop.view.widgets import sliders
-    from negpy.desktop.view.widgets.sliders import _MAX_WAIT_MS
+    from negpy.desktop.view.widgets.sliders import _MAX_WAIT_MS, _NEXT_MOVE_MS
 
     monkeypatch.setattr(sliders, "perf_counter", lambda: 10.0)
     slider = CompactSlider("Print Density", 0.0, 2.0, 1.0)
@@ -697,7 +784,7 @@ def test_first_drag_step_arms_zero_delay_and_skips_redundant_label_qss(qapp, mon
     slider.max_wait.stop()
 
     slider.slider.setValue(slider._to_int(1.2))
-    assert slider.max_wait.interval() == _MAX_WAIT_MS
+    assert slider.max_wait.interval() == _MAX_WAIT_MS + _NEXT_MOVE_MS
     slider.slider.setValue(slider._to_int(1.3))
     # Once, as the name turns white.
     assert len(qss_calls) == 1
@@ -705,7 +792,7 @@ def test_first_drag_step_arms_zero_delay_and_skips_redundant_label_qss(qapp, mon
     slider.max_wait.stop()
 
 
-@pytest.mark.parametrize("since, wait", [(0.0, 16), (0.0105, 6), (0.016, 0), (5.0, 0)])
+@pytest.mark.parametrize("since, wait", [(0.0, 25), (0.0105, 15), (0.0115, 14), (0.0125, 0), (0.016, 0), (5.0, 0)])
 def test_a_drag_step_waits_from_the_last_frame(qapp, monkeypatch, since, wait):
     """Counted from the step itself, a hand moving at the same rate would lose every other step."""
     from negpy.desktop.view.widgets import sliders

@@ -2,13 +2,14 @@ import math
 import struct
 import sys
 import weakref
-from typing import Any, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 import wgpu  # type: ignore
 from PyQt6.QtCore import QEvent, Qt, QTimer
 from PyQt6.QtGui import QColor, QImage, QPalette
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
+from negpy.desktop.view.canvas.drag_picture import UNIFORM_FLOATS as _UNIFORM_FLOATS, CanvasPainter, DragPicture, DragSurface, Drawing
 from negpy.desktop.view.canvas.film_view import FilmView
 from negpy.desktop.view.styles.theme import THEME
 from rendercanvas.pyqt6 import RenderCanvas
@@ -24,8 +25,6 @@ logger = get_logger(__name__)
 
 # The canvas draws opaque pixels only. With an alpha channel, Qt blends each one instead of copying it.
 BITMAP_FORMAT_MAP["rgba-u8"] = QImage.Format.Format_RGBX8888
-
-_UNIFORM_FLOATS = 56
 
 
 class GPUCanvasWidget(QWidget):
@@ -102,7 +101,13 @@ class GPUCanvasWidget(QWidget):
         # The film of a draw on its way, and the bitmap that its own replaces.
         self._film_drawn: Optional[Tuple[Optional[FilmView], Any]] = None
         self._draw_asked = False
-        self._spare_bitmap: Optional[np.ndarray] = None
+        # Memory of bitmaps that are off the screen, for the next ones.
+        self._spare_bitmaps: List[np.ndarray] = []
+        self._drag_surface: Optional[DragSurface] = None
+        # Drag pictures shown so far, and how many there were at the last draw of this canvas.
+        self._drag_pictures = 0
+        self._drag_pictures_before_draw = 0
+        self._drag_picture_unpainted = False
 
     def film_on_screen(self) -> Optional[FilmView]:
         """The film as the canvas paints it: a draw behind `film`, until the bitmap is back from the GPU."""
@@ -207,6 +212,8 @@ class GPUCanvasWidget(QWidget):
         self._upload_display_lut()
         self._create_render_pipeline(self.format)
 
+        self._drag_surface = None
+
         # Initial clear
         self.canvas.request_draw(self._draw_frame)
 
@@ -295,16 +302,84 @@ class GPUCanvasWidget(QWidget):
         )
 
     def _copy_bitmap(self, mapped: Any, dtype: Any, shape: Tuple[int, int, int], stride: int, channels: int) -> np.ndarray:
-        """The drawn picture out of the GPU's buffer, into the array of the picture before the one on screen. The
+        """The drawn picture out of the GPU's buffer, into the array of one that has left the screen. The
         pages of a new array take several times longer than the copy."""
         source = np.frombuffer(mapped, dtype).reshape(shape[0], stride, channels)[:, : shape[1]]
-        shown = getattr(getattr(self.canvas, "_subwidget", None), "_last_image", None)
-        shown = None if shown is None else shown[1]
-        target, self._spare_bitmap = self._spare_bitmap, shown
+        shown = self._bitmap_memory()
+        if shown is not None and self.shows_drag_picture():
+            return shown  # a drag picture came after this draw began, and is newer
+        target = self._spare_bitmaps.pop() if self._spare_bitmaps else None
+        self._keep_spare(shown)
         if target is None or target is shown or target.shape != shape or target.dtype != source.dtype:
             return source.copy()
         np.copyto(target, source)
         return target
+
+    def _bitmap_memory(self) -> Optional[np.ndarray]:
+        shown = getattr(getattr(self.canvas, "_subwidget", None), "_last_image", None)
+        return None if shown is None else shown[1]
+
+    def _keep_spare(self, bitmap: Optional[np.ndarray]) -> None:
+        """A drag needs three bitmaps: on screen, landing, and in the next render."""
+        if bitmap is not None and all(bitmap is not kept for kept in self._spare_bitmaps):
+            self._spare_bitmaps = [bitmap, *self._spare_bitmaps[:1]]
+
+    def _drag_drawing(self) -> Optional[Drawing]:
+        """How the canvas draws its texture now, or None when a drag picture cannot stand in for that draw."""
+        sub = getattr(self.canvas, "_subwidget", None)
+        if (
+            self.render_pipeline is None
+            or self.format != "rgba8unorm"
+            or self.presents_to_screen()
+            or not self.isVisible()
+            or self._needs_sync_present
+            or self._bitmap_memory() is None
+            or self.film is not None
+            or self.compare_mode_code
+            or getattr(self.parent(), "_compare_awaiting_edit", False)
+            or self.current_texture_view is None
+            or isinstance(self.current_texture_view, wgpu.GPUBuffer)
+        ):
+            return None
+        width, height = sub.get_physical_size()
+        return Drawing((width, height), self._uniforms(width, height, self.current_texture_view), self.lut_view, self._bg)
+
+    def drag_picture(self) -> Optional[DragPicture]:
+        """Where the render thread draws the next frame of a drag, as this canvas would."""
+        drawing = self._drag_drawing()
+        if drawing is None:
+            return None
+        if self._drag_surface is None:
+            self._drag_surface = DragSurface(self._painter(), self.format)
+        memory = self._spare_bitmaps.pop() if self._spare_bitmaps else None
+        return DragPicture(self._drag_surface, drawing, (*self.image_size, self.after_content_rect), memory)
+
+    def shows_drag_picture(self) -> bool:
+        """Whether a drag's picture is on screen. Another one follows it, or the draw that ends the drag."""
+        return self.isVisible() and self._drag_pictures != self._drag_pictures_before_draw
+
+    def _show_drag_picture(self, picture: DragPicture, texture: Any) -> bool:
+        """Put it on screen, unless this canvas would draw the texture otherwise by now."""
+        if picture.bitmap is None or picture.texture is not texture or picture.drawing != self._drag_drawing():
+            self._keep_spare(picture.memory)
+            return False
+        shown = self._bitmap_memory()
+        self._drag_pictures += 1
+        self._draw_asked = False
+        self._film_on_screen = self._film_drawn = None
+        sub = self.canvas._subwidget
+        sub._rc_present_bitmap(data=picture.bitmap, format="rgba-u8")
+        sub._rc_request_paint()
+        self._drag_picture_unpainted = True
+        self._keep_spare(shown)
+        return True
+
+    def paint_drag_picture(self) -> None:
+        """Paint the window now that a drag picture is in and the panels show its frame. An update waits for the
+        screen's next refresh before it paints, and shows a refresh later."""
+        if self._drag_picture_unpainted:
+            self._drag_picture_unpainted = False
+            self.canvas._subwidget.repaint()
 
     def presents_to_screen(self) -> bool:
         """True when the frame goes to a native surface of its own, which the overlay
@@ -327,7 +402,9 @@ class GPUCanvasWidget(QWidget):
         self._needs_sync_present = True
         super().hideEvent(event)
 
-    def update_texture(self, tex_wrapper: Any, content_rect: Optional[Tuple[int, int, int, int]] = None) -> None:
+    def update_texture(
+        self, tex_wrapper: Any, content_rect: Optional[Tuple[int, int, int, int]] = None, picture: Optional[DragPicture] = None
+    ) -> None:
         self._current_texture = tex_wrapper
         self.current_texture_view = tex_wrapper.view
         self.image_size = (tex_wrapper.width, tex_wrapper.height)
@@ -335,6 +412,8 @@ class GPUCanvasWidget(QWidget):
         self.display_rotation = 0
         self.display_flip_h = False
         self._drawn_compare_mode = self.compare_mode_code
+        if picture is not None and self._show_drag_picture(picture, tex_wrapper):
+            return
         self._draw_asked = True
         self.canvas.request_draw(self._draw_frame)
         sub = getattr(self.canvas, "_subwidget", None)
@@ -813,6 +892,105 @@ class GPUCanvasWidget(QWidget):
         with self._current_texture.draw_lock:
             self._encode_and_submit()
 
+    def _shows_before_alone(self) -> bool:
+        """Whether the held baseline is the picture, and not one side of it."""
+        return self._active_mode() > 1.5 and (self.current_texture_view is None or getattr(self.parent(), "_compare_awaiting_edit", False))
+
+    def _active_mode(self) -> float:
+        return float(self.compare_mode_code if self.before_texture_view is not None else 0)
+
+    def _painter(self) -> CanvasPainter:
+        return CanvasPainter(
+            self.device, self.render_pipeline, self.bind_group_layout, self.lut_sampler, self._dummy_before_view, self._no_frame
+        )
+
+    def _uniforms(self, width: int, height: int, tex_view: Any) -> bytes:
+        """What the shader needs to draw *tex_view* on a canvas of this many physical pixels."""
+        active_mode, use_before_geom = self._active_mode(), self._shows_before_alone()
+        ww, wh = float(width), float(height)
+        rot = self.display_rotation % 4
+        flip_h = self.display_flip_h
+        orient = float(rot + (4 if flip_h else 0))
+        geom_size = self.before_image_size if use_before_geom else self.image_size
+        geom_rect = self.before_content_rect if use_before_geom else self.after_content_rect
+        raw_iw, raw_ih = float(max(1, geom_size[0])), float(max(1, geom_size[1]))
+        iw, ih = (raw_ih, raw_iw) if rot % 2 == 1 else (raw_iw, raw_ih)
+        fw, fh, fx, fy, pw, ph = (iw, ih, 0.0, 0.0, iw, ih)
+        film_rows, around, vignette = (0.0,) * 12, self._bg, (0.0,) * 12
+        if self.film is not None:
+            fw, fh, fx, fy, pw, ph = self.film.placement
+            iw = (raw_ih if self.film.sideways else raw_iw) / self.film.covers[0]
+
+        dpr = self.devicePixelRatioF()
+        margin_px = 2.0 * self.fit_margin * dpr
+        r = min(max(1.0, ww - margin_px) / fw, max(1.0, wh - margin_px) / fh)
+        nw, nh = pw * r, ph * r
+
+        nx = (ww - fw * r) / 2.0 + fx * r
+        ny = (wh - fh * r) / 2.0 + fy * r
+        if self.film is not None:
+            # The quad covers the paper, or the turned film, which reaches past the frame.
+            x1, y1, x2, y2 = self.film.bounds()
+            nx, ny, nw, nh = nx + x1 * nw, ny + y1 * nh, (x2 - x1) * nw, (y2 - y1) * nh
+            m = self.film.to_texture @ self.film.to_film @ np.array([[x2 - x1, 0.0, x1], [0.0, y2 - y1, y1], [0.0, 0.0, 1.0]])
+            film_rows = (*m[0], 1.0, *m[1], 0.0 if self.film.paper is None else 1.0, *m[2], 0.0)
+            orient = 0.0
+
+        ax, ay, aw, ah = self._norm_rect(geom_rect, geom_size)
+        if self.film is not None:
+            cx1, cy1, cx2, cy2 = self.film.crop
+            crop = (cx1 - x1) / (x2 - x1), (cy1 - y1) / (y2 - y1), (cx2 - cx1) / (x2 - x1), (cy2 - cy1) / (y2 - y1)
+            stops, size, roundness = self.film.vignette
+            vignette = (stops * WORKING_INV_GAMMA, size, roundness, 0.0, *crop, *self.film.crop_size(), 0.0, 0.0)
+            if self.film.paper is not None:
+                around = self.film.paper
+                ax, ay, aw, ah = crop
+        bx, by, bw, bh = self._norm_rect(self.before_content_rect, self.before_image_size)
+        biw, bih = float(max(1, self.before_image_size[0])), float(max(1, self.before_image_size[1]))
+        eff_aw, eff_ah = (ah, aw) if rot % 2 == 1 else (aw, ah)
+        eff_bw, eff_bh = (bih * bh, biw * bw) if rot % 2 == 1 else (biw * bw, bih * bh)
+        before_scale = min(
+            (nw * self.zoom * eff_aw) / max(1.0, eff_bw),
+            (nh * self.zoom * eff_ah) / max(1.0, eff_bh),
+        )
+
+        frame, before_frame = (isinstance(view, wgpu.GPUBuffer) for view in (tex_view, self.before_texture_view))
+        return struct.pack(
+            f"{_UNIFORM_FLOATS}f",
+            (nx / ww) * 2.0 - 1.0,
+            1.0 - (ny / wh) * 2.0,
+            (nw / ww) * 2.0,
+            (nh / wh) * 2.0,
+            self.zoom,
+            self.pan_x,
+            self.pan_y,
+            float(self._lut_n),
+            # Screen pixels per image pixel: r fits the image, zoom scales it.
+            r * (pw / iw) * self.zoom,
+            active_mode,
+            self.compare_split,
+            before_scale,
+            ax,
+            ay,
+            aw,
+            ah,
+            bx,
+            by,
+            bw,
+            bh,
+            orient,
+            float(geom_size[0]) if frame else 0.0,
+            float(self.before_image_size[0]) if before_frame else 0.0,
+            0.0,
+            self._turn(),
+            *self._pivot,
+            0.0,
+            *film_rows,
+            *around,
+            1.0,
+            *vignette,
+        )
+
     def _encode_and_submit(self) -> None:
         try:
             current_tex = self.context.get_current_texture()
@@ -827,147 +1005,22 @@ class GPUCanvasWidget(QWidget):
         self.film_on_screen()
         self._film_drawn = self.film, self._bitmap()
         bind_group = None
-        active_mode = float(self.compare_mode_code if self.before_texture_view is not None else 0)
-        use_before_geom = active_mode > 1.5 and (
-            self.current_texture_view is None or getattr(self.parent(), "_compare_awaiting_edit", False)
-        )
-        tex_view = self.before_texture_view if use_before_geom else self.current_texture_view
+        tex_view = self.before_texture_view if self._shows_before_alone() else self.current_texture_view
         if tex_view is not None:
-            ww, wh = float(current_tex.width), float(current_tex.height)
-            rot = self.display_rotation % 4
-            flip_h = self.display_flip_h
-            orient = float(rot + (4 if flip_h else 0))
-            geom_size = self.before_image_size if use_before_geom else self.image_size
-            geom_rect = self.before_content_rect if use_before_geom else self.after_content_rect
-            raw_iw, raw_ih = float(max(1, geom_size[0])), float(max(1, geom_size[1]))
-            iw, ih = (raw_ih, raw_iw) if rot % 2 == 1 else (raw_iw, raw_ih)
-            fw, fh, fx, fy, pw, ph = (iw, ih, 0.0, 0.0, iw, ih)
-            film_rows, around, vignette = (0.0,) * 12, self._bg, (0.0,) * 12
-            if self.film is not None:
-                fw, fh, fx, fy, pw, ph = self.film.placement
-                iw = (raw_ih if self.film.sideways else raw_iw) / self.film.covers[0]
-
-            dpr = self.devicePixelRatioF()
-            margin_px = 2.0 * self.fit_margin * dpr
-            r = min(max(1.0, ww - margin_px) / fw, max(1.0, wh - margin_px) / fh)
-            nw, nh = pw * r, ph * r
-
-            nx = (ww - fw * r) / 2.0 + fx * r
-            ny = (wh - fh * r) / 2.0 + fy * r
-            if self.film is not None:
-                # The quad covers the paper, or the turned film, which reaches past the frame.
-                x1, y1, x2, y2 = self.film.bounds()
-                nx, ny, nw, nh = nx + x1 * nw, ny + y1 * nh, (x2 - x1) * nw, (y2 - y1) * nh
-                m = self.film.to_texture @ self.film.to_film @ np.array([[x2 - x1, 0.0, x1], [0.0, y2 - y1, y1], [0.0, 0.0, 1.0]])
-                film_rows = (*m[0], 1.0, *m[1], 0.0 if self.film.paper is None else 1.0, *m[2], 0.0)
-                orient = 0.0
-
-            ax, ay, aw, ah = self._norm_rect(geom_rect, geom_size)
-            if self.film is not None:
-                cx1, cy1, cx2, cy2 = self.film.crop
-                crop = (cx1 - x1) / (x2 - x1), (cy1 - y1) / (y2 - y1), (cx2 - cx1) / (x2 - x1), (cy2 - cy1) / (y2 - y1)
-                stops, size, roundness = self.film.vignette
-                vignette = (stops * WORKING_INV_GAMMA, size, roundness, 0.0, *crop, *self.film.crop_size(), 0.0, 0.0)
-                if self.film.paper is not None:
-                    around = self.film.paper
-                    ax, ay, aw, ah = crop
-            bx, by, bw, bh = self._norm_rect(self.before_content_rect, self.before_image_size)
-            biw, bih = float(max(1, self.before_image_size[0])), float(max(1, self.before_image_size[1]))
-            eff_aw, eff_ah = (ah, aw) if rot % 2 == 1 else (aw, ah)
-            eff_bw, eff_bh = (bih * bh, biw * bw) if rot % 2 == 1 else (biw * bw, bih * bh)
-            before_scale = min(
-                (nw * self.zoom * eff_aw) / max(1.0, eff_bw),
-                (nh * self.zoom * eff_ah) / max(1.0, eff_bh),
-            )
-
+            self.device.queue.write_buffer(self.uniform_buffer, 0, self._uniforms(current_tex.width, current_tex.height, tex_view))
             before_view = self.before_texture_view if self.before_texture_view is not None else self._dummy_before_view
-            # An image comes as a texture view or, from an RgbFrame, as a buffer. The other binding takes a dummy.
-            frame, before_frame = (isinstance(view, wgpu.GPUBuffer) for view in (tex_view, before_view))
-
-            self.device.queue.write_buffer(
-                self.uniform_buffer,
-                0,
-                struct.pack(
-                    f"{_UNIFORM_FLOATS}f",
-                    (nx / ww) * 2.0 - 1.0,
-                    1.0 - (ny / wh) * 2.0,
-                    (nw / ww) * 2.0,
-                    (nh / wh) * 2.0,
-                    self.zoom,
-                    self.pan_x,
-                    self.pan_y,
-                    float(self._lut_n),
-                    # Screen pixels per image pixel: r fits the image, zoom scales it.
-                    r * (pw / iw) * self.zoom,
-                    active_mode,
-                    self.compare_split,
-                    before_scale,
-                    ax,
-                    ay,
-                    aw,
-                    ah,
-                    bx,
-                    by,
-                    bw,
-                    bh,
-                    orient,
-                    float(geom_size[0]) if frame else 0.0,
-                    float(self.before_image_size[0]) if before_frame else 0.0,
-                    0.0,
-                    self._turn(),
-                    *self._pivot,
-                    0.0,
-                    *film_rows,
-                    *around,
-                    1.0,
-                    *vignette,
-                ),
-            )
-
             try:
-                bind_group = self.device.create_bind_group(
-                    layout=self.bind_group_layout,
-                    entries=[
-                        {"binding": 0, "resource": self._dummy_before_view if frame else tex_view},
-                        {
-                            "binding": 1,
-                            "resource": {
-                                "buffer": self.uniform_buffer,
-                                "offset": 0,
-                                "size": 4 * _UNIFORM_FLOATS,
-                            },
-                        },
-                        {"binding": 2, "resource": self.lut_view},
-                        {"binding": 3, "resource": self.lut_sampler},
-                        {"binding": 4, "resource": self._dummy_before_view if before_frame else before_view},
-                        {"binding": 5, "resource": tex_view if frame else self._no_frame},
-                        {"binding": 6, "resource": before_view if before_frame else self._no_frame},
-                    ],
-                )
+                bind_group = self._painter().bind(tex_view, before_view, self.uniform_buffer, self.lut_view)
             except (RuntimeError, wgpu.GPUError) as exc:
                 # Skip the whole render pass rather than submitting LoadOp.clear alone,
                 # which would overwrite the canvas with a single black frame.
                 logger.debug("stale texture view during draw: %s", exc)
                 return
 
-        enc = self.device.create_command_encoder()
-        pass_enc = enc.begin_render_pass(
-            color_attachments=[
-                {
-                    "view": current_tex.create_view(),
-                    "load_op": wgpu.LoadOp.clear,
-                    "store_op": wgpu.StoreOp.store,
-                    "clear_value": (*self._bg, 1),
-                }
-            ]
-        )
-        if bind_group is not None:
-            pass_enc.set_pipeline(self.render_pipeline)
-            pass_enc.set_bind_group(0, bind_group)
-            pass_enc.draw(4, 1, 0, 0)
-
         try:
-            pass_enc.end()
-            self.device.queue.submit([enc.finish()])
+            self.device.queue.submit([self._painter().encode(current_tex, self._bg, bind_group).finish()])
         except (RuntimeError, wgpu.GPUError) as exc:
             logger.debug("stale texture view during submit: %s", exc)
+            return
+        # Not for a draw that gave up: its target still holds the last frame this canvas drew itself.
+        self._drag_pictures_before_draw = self._drag_pictures

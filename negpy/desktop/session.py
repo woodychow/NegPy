@@ -416,6 +416,9 @@ class AppState:
     # A painted peek's canvas keys (negative, embedded, Check Flat Field), apart from last_metrics,
     # which holds the print. Stays until the print is painted again, not until the peek flag drops.
     peek_frame: Optional[Dict[str, Any]] = None
+    # The canvas's DragPicture for the render of a drag that starts now, then for the one that lands now.
+    # None in between.
+    drag_picture: Optional[Any] = None
 
     # Linear Output: export the loader's raw decoded buffer as an untagged 16-bit TIFF.
     linear_output: bool = False

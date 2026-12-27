@@ -37,6 +37,11 @@ _RESET_HINT = f'<div style="color:{THEME.text_secondary};">{tr("Double-click the
 _EMIT_INTERVAL_MS = 16
 # Longest a moving drag waits for a render: without it a steady drag renders only when it pauses.
 _MAX_WAIT_MS = 16
+# A move this close to the end of the wait does not wait for it: moves do not come at exact times, and at
+# 75 or 144 a second the next one is well past it.
+_EARLY_MS = 4
+# How long past the wait a next move may still come. A mouse moves 120 times a second or more.
+_NEXT_MOVE_MS = 9
 # A held step repeats like a held button.
 _REPEAT_DELAY_MS = 300
 _REPEAT_INTERVAL_MS = 100
@@ -511,14 +516,26 @@ class BaseSlider(QWidget):
         self._schedule_emit()
 
     def _schedule_emit(self) -> None:
-        """Trailing debounce, with at most one frame per `_MAX_WAIT_MS` while the drag moves.
-        The wait counts from the last frame, not from this move: the moves come about as often, and one
-        that waited again in full would drop the next. A move past it fires on the next event-loop tick.
-        The drag renders at once, and the move event itself does no render work."""
+        """Trailing debounce, with at most about one frame per `_MAX_WAIT_MS` while the drag moves, counted from
+        the last frame. The frame starts with a move, on the next event-loop tick, so that it shows where the hand
+        is: a timer that ran out between two moves would show the older one. The timer is for a hand that stops
+        short of the next frame. The move event itself does no render work."""
         BaseSlider._last_moved = weakref.ref(self)
-        if not self.max_wait.isActive():
-            self.max_wait.start(math.ceil(max(0.0, _MAX_WAIT_MS - (perf_counter() - self._emitted_at) * 1000.0)))
+        left = _MAX_WAIT_MS - (perf_counter() - self._emitted_at) * 1000.0
+        if left <= _EARLY_MS:
+            self.max_wait.start(0)
+        elif not self.max_wait.isActive():
+            self.max_wait.start(math.ceil(left + _NEXT_MOVE_MS))
         self.timer.start(_EMIT_INTERVAL_MS)
+
+    @staticmethod
+    def emit_waiting() -> None:
+        """End the wait of the slider under the hand: the next frame of its drag is about to start, and would
+        show a value the hand has left."""
+        slider = BaseSlider._in_hand()
+        if slider is not None and slider.max_wait.isActive():
+            slider.max_wait.stop()
+            slider._on_max_wait()
 
     def _on_max_wait(self) -> None:
         if self.timer.isActive():
