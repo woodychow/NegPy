@@ -76,7 +76,7 @@ Actions with no default key are not listed; every one of them can still be bound
 | Key | Action |
 |-----|--------|
 | `I` | Frame info on the canvas: off, basic or full |
-| `Ctrl + [` | Collapse or expand the Film Strip |
+| `Ctrl + [` | Show or hide the Film Strip |
 | `Ctrl + ]` | Toggle controls panel (re-docks when floating) |
 | `Ctrl + Shift + L` | Dock the controls panel and expand the Film Strip |
 | `Shift + H` | Hide the controls panel and collapse the Film Strip, or bring both back |

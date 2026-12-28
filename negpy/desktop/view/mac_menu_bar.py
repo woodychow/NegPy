@@ -35,6 +35,8 @@ from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QAction, QDesktopServices, QKeySequence
 from PyQt6.QtWidgets import QApplication, QMenu, QMenuBar
 
+from negpy.desktop.view.canvas.hud import INFO_LEVEL_LABELS
+from negpy.desktop.view.canvas.toolbar import VIEW_SOURCES
 from negpy.desktop.view.file_actions import TRASH_LABEL, _targets
 from negpy.desktop.view.keyboard_shortcuts import _reset_selected
 from negpy.desktop.view.mac_window import add_globe_full_screen_key, disable_automatic_menu_items, keep_menu_keys_as_bound
@@ -201,6 +203,9 @@ class MacMenuBar(QMenuBar):
         """Not the same as an open frame: a search that hides it leaves it on screen, selected no more."""
         return bool(_targets(self._window.state))
 
+    def _files_open(self) -> bool:
+        return bool(self._window.state.uploaded_files)
+
     def _frames_shown(self) -> bool:
         return self._window.controller.session.asset_model.rowCount() > 0
 
@@ -214,6 +219,11 @@ class MacMenuBar(QMenuBar):
         self._add_main(menu, tr("Add Files…"), slot=window.file_browser.prompt_add_files)
         self._add_main(menu, tr("Add Folder…"), slot=window.file_browser.prompt_add_folder)
         self._add_main(menu, tr("Import Folder as a Roll…"), action_id="import_roll")
+        menu.addSeparator()
+        self._add_main(menu, tr("Save as Virtual Roll…"), action_id="save_as_roll", ready=self._files_open)
+        hot_folder = window.file_browser.hot_folder_action
+        self._add_main(menu, tr("Hot Folder"), slot=hot_folder.toggle, ready=hot_folder.isEnabled, checked=hot_folder.isChecked)
+        self._add_main(menu, tr("Unload All…"), action_id="close_roll", ready=self._files_open)
         menu.addSeparator()
         self._add_main(menu, tr("Export"), action_id="export", ready=self._frame_open)
         self._add_main(menu, tr("Contact Sheet…"), action_id="contact_sheet", ready=self._frames_shown)
@@ -274,12 +284,60 @@ class MacMenuBar(QMenuBar):
             checked=lambda: window.reference_pane.isVisible(),
         )
         self._add_main(menu, tr("HQ Preview"), action_id="toggle_hq", checked=lambda: state.hq_preview)
+        self._add_peeks(menu)
+        self._add_overlays(menu)
         menu.addSeparator()
         self._add_main(menu, tr("Film Strip"), action_id="toggle_film_strip", checked=window.film_strip_expanded)
         self._add_main(menu, tr("Controls"), action_id="toggle_right_panel", checked=lambda: window.drawer.isVisible())
         menu.addSeparator()
         self.act_full_screen = self._add(menu, tr("Enter Full Screen"), slot=self._toggle_full_screen, key=MENU_KEYS["full_screen"])
         return menu
+
+    def _add_peeks(self, view_menu: QMenu) -> None:
+        """What the header's Print menu holds. By slot, because a held key ends the peek when it is released."""
+        controller, state = self._window.controller, self._window.state
+        menu = view_menu.addMenu(tr("Peek"))
+        assert menu is not None
+        for flag, _icon, text, action_id, _tip in VIEW_SOURCES:
+            if flag in ("", "compare_mode"):
+                continue
+            self._add_main(
+                menu,
+                text,
+                slot=getattr(controller, action_id),
+                ready=(lambda: self._canvas_ready() and bool(state.config.flatfield.profile_id))
+                if flag == "flatfield_peek"
+                else self._canvas_ready,
+                checked=lambda flag=flag: bool(getattr(state, flag)),
+            )
+
+    def _add_overlays(self, view_menu: QMenu) -> None:
+        """What the toolbar's ⋯ menu holds elsewhere: the marks over the photo, and the Frame Info levels."""
+        controller, state = self._window.controller, self._window.state
+
+        def on_print() -> bool:
+            """The flat scan shows neither zones nor clipping."""
+            return self._canvas_ready() and not state.flat_peek
+
+        menu = view_menu.addMenu(tr("Overlays"))
+        assert menu is not None
+        for text, action_id, flag, ready in (
+            (tr("Zone Overlay"), "toggle_zones", "zones_overlay", on_print),
+            (tr("Clipping Overlay"), "toggle_clipping_overlay", "clipping_overlay", on_print),
+            (tr("Probe at Cursor"), "toggle_cursor_probe", "cursor_probe", self._canvas_ready),
+            (tr("Grain Focuser"), "toggle_grain_focuser", "grain_focuser", self._canvas_ready),
+            (tr("Printing Notes"), "toggle_printing_notes", "printing_notes", self._canvas_ready),
+        ):
+            self._add_main(menu, text, action_id=action_id, ready=ready, checked=lambda flag=flag: bool(getattr(state, flag)))
+        info = view_menu.addMenu(tr("Frame Info"))
+        assert info is not None
+        for level, text in enumerate(INFO_LEVEL_LABELS):
+            self._add_main(
+                info,
+                text,
+                slot=lambda level=level: controller.set_canvas_info_level(level),
+                checked=lambda level=level: state.canvas_info_level == level,
+            )
 
     def _toggle_full_screen(self) -> None:
         if QApplication.activeModalWidget() is not None or self._window.isMinimized():

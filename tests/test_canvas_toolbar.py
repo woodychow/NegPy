@@ -1,22 +1,38 @@
 import sys
 import unittest
+import math
 from unittest.mock import MagicMock, patch
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QApplication, QDialog, QMenu, QPushButton
+from PyQt6.QtCore import QPoint, Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QAbstractButton, QApplication, QDialog, QMenu, QPushButton, QWidget
 
 from negpy.desktop.proof_session import ProofSession
 from negpy.features.proof.logic import ProofCell, ProofKind
 from negpy.features.exposure.models import ExposureConfig
-from negpy.desktop.view.canvas.toolbar import DEFAULT_TOOLBAR_IDS, TOOLBAR_ITEM_BY_ID, TOOLBAR_ITEMS, ActionToolbar, load_toolbar_items
+from negpy.desktop.view.canvas.toolbar import (
+    CANVAS_COLORS,
+    DEFAULT_TOOLBAR_IDS,
+    TOOLBAR_ITEM_BY_ID,
+    TOOLBAR_ITEMS,
+    ActionToolbar,
+    load_toolbar_items,
+)
 from negpy.desktop.session import ToolMode
+from negpy.desktop.view.styles.templates import BAR_ICON_SIZE, bar_inks, contrast
+from negpy.desktop.view.styles.theme import THEME
 from negpy.domain.models import WorkspaceConfig
 
 if not QApplication.instance():
     _app = QApplication(sys.argv)
 
 
-def _make_toolbar() -> ActionToolbar:
+# Every control the row carried by default before the header, so a test has something to fold.
+_LONG_ROW = ("prev", "next", "rot_l", "rot_r", "flip_h", "flip_v", "tools", "undo", "redo", "source", "average", "export", "overlays")
+
+
+def _make_toolbar(items: tuple[str, ...] | None = None, menu_bar: bool = False) -> ActionToolbar:
+    """The header with *items* on its row, else the stock ones; without a menu bar it has its ⋯ button on every platform."""
     controller = MagicMock()
     controller.session = MagicMock()
     controller.session.state = MagicMock()
@@ -50,12 +66,14 @@ def _make_toolbar() -> ActionToolbar:
     controller.session.state.config.geometry.flip_vertical = False
     controller.session.state.canvas_bg_index = 0
     controller.session.asset_model.actual_to_display.return_value = 0
-    controller.session.asset_model.rowCount.return_value = 2
+    controller.session.asset_model.rowCount.return_value = 1
     controller.session.repo.get_global_setting.return_value = 1.0
+    if items is not None:
+        controller.session.repo = _repo(list(items))
     controller.canvas = None
     controller.average_scopes.return_value = {}
     controller.render_worker.processor.backend_name = "CPU"
-    return ActionToolbar(controller)
+    return ActionToolbar(controller, menu_bar=menu_bar)
 
 
 def _repo(stored, added=("tools", "export", "average")) -> MagicMock:
@@ -85,7 +103,7 @@ def test_construction_does_not_show_orphan_controls(top_level_show_spy):
 
 class TestCanvasToolbarResponsive(unittest.TestCase):
     def test_bar_width_never_exceeds_the_available_width(self):
-        tb = _make_toolbar()
+        tb = _make_toolbar(_LONG_ROW)
         tb.show()
         QApplication.processEvents()
 
@@ -98,7 +116,7 @@ class TestCanvasToolbarResponsive(unittest.TestCase):
         from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
         host = QWidget()
-        QVBoxLayout(host).addWidget(tb := _make_toolbar())
+        QVBoxLayout(host).addWidget(tb := _make_toolbar(_LONG_ROW))
         host.resize(560, 60)
         host.show()
         QApplication.processEvents()
@@ -108,7 +126,7 @@ class TestCanvasToolbarResponsive(unittest.TestCase):
         self.assertLess(_visible_item_count(tb), len(tb._item_ids))
 
     def test_wider_canvas_shows_more_controls(self):
-        tb = _make_toolbar()
+        tb = _make_toolbar(_LONG_ROW)
         tb.show()
         QApplication.processEvents()
 
@@ -126,21 +144,25 @@ class TestCanvasToolbarResponsive(unittest.TestCase):
             self.assertGreaterEqual(nxt, prev)
 
     def test_anchors_and_core_controls_always_visible(self):
-        tb = _make_toolbar()
+        tb = _make_toolbar(_LONG_ROW)
+        tb.set_frame("a.tif")
         tb.show()
         QApplication.processEvents()
 
         for canvas_w in (480, 800, 1200):
             tb.set_available_width(canvas_w)
             QApplication.processEvents()
+            self.assertTrue(tb.title_label.isVisible())
+            self.assertTrue(tb.btn_zoom.isVisible())
             self.assertTrue(tb.btn_prev.isVisible())
             self.assertTrue(tb.btn_next.isVisible())
+            self.assertTrue(tb.source_choice.isVisible())
+            self.assertTrue(tb.btn_light_table.isVisible())
             self.assertTrue(tb.btn_overflow.isVisible())
-            self.assertTrue(tb.btn_toggle_strip.isVisible())
-            self.assertTrue(tb.btn_toggle_right.isVisible())
 
     def test_full_width_shows_every_chosen_control(self):
-        tb = _make_toolbar()
+        tb = _make_toolbar(_LONG_ROW)
+        tb.set_frame("a.tif")
         tb.show()
         QApplication.processEvents()
 
@@ -153,17 +175,14 @@ class TestCanvasToolbarResponsive(unittest.TestCase):
         self.assertTrue(tb.btn_zoom.isVisible())
 
     def test_every_visible_control_shares_one_row_height(self):
-        tb = _make_toolbar()
+        tb = _make_toolbar(_LONG_ROW)
         tb.set_available_width(1600)
         tb.show()
         QApplication.processEvents()
 
         row = [
-            tb.btn_toggle_strip,
             tb.btn_prev,
-            tb.position_label,
             tb.btn_next,
-            tb.btn_zoom,
             tb.btn_rot_l,
             tb.btn_rot_r,
             tb.btn_flip_h,
@@ -173,8 +192,8 @@ class TestCanvasToolbarResponsive(unittest.TestCase):
             tb.btn_redo,
             tb.source_choice,
             tb.overlays_menu,
+            tb.btn_light_table,
             tb.btn_overflow,
-            tb.btn_toggle_right,
         ]
         edges = {(w.mapTo(tb, w.rect().topLeft()).y(), w.mapTo(tb, w.rect().bottomLeft()).y()) for w in row if w.isVisible()}
         self.assertEqual(len(edges), 1, f"toolbar controls disagree on top/bottom edges: {sorted(edges)}")
@@ -198,6 +217,8 @@ class TestCanvasToolbarResponsive(unittest.TestCase):
             tb._ov_rot_r_action,
             tb._ov_flip_h_action,
             tb._ov_flip_v_action,
+            tb._ov_strip_action,
+            tb._ov_controls_action,
         ]
 
     def test_the_overflow_menu_groups_the_view_and_help_in_submenus(self):
@@ -211,7 +232,7 @@ class TestCanvasToolbarResponsive(unittest.TestCase):
 
         view = submenus["View"].actions()
         headers = [a.defaultWidget().text() for a in view if isinstance(a, QWidgetAction)]
-        self.assertEqual([h.upper() for h in headers], ["ZOOM", "COMPARE", "PEEK", "OVERLAYS"])
+        self.assertEqual([h.upper() for h in headers], ["ZOOM", "COMPARE", "PEEK", "OVERLAYS", "WINDOW"])
         for action in (tb._ov_hq_action, tb._ov_compare_action, tb._ov_flat_peek_action, tb._ov_zones_action, tb._ov_notes_action):
             self.assertIn(action, view)
         self.assertIn(tb._update_action, submenus["Help"].actions())
@@ -230,6 +251,53 @@ class TestCanvasToolbarResponsive(unittest.TestCase):
 
         self.assertNotEqual(tb._help_menu.menuAction().icon().cacheKey(), before)
         self.assertEqual(tb._update_action.text(), "Update to v9.9.9…")
+
+    def test_the_update_button_is_green_on_every_background(self):
+        tb = _make_toolbar(menu_bar=True)
+        tb.set_update_available("9.9.9")
+        for ground, _rgb, name in CANVAS_COLORS:
+            tb.set_ground(ground)
+            image = tb.btn_update.icon().pixmap(32).toImage()
+            pixels = (image.pixelColor(x, y) for x in range(image.width()) for y in range(image.height()))
+            ink = next(color for color in pixels if color.alpha() == 255)
+            self.assertGreater(ink.green(), max(ink.red(), ink.blue()) + 12, name)
+            self.assertGreaterEqual(contrast(ink.name(), bar_inks(ground).track), 4.4, name)
+
+    def test_a_fold_that_changes_the_zoom_ends_with_what_fits(self):
+        """The header's new size gives the canvas one too, and its zoom changes in the middle of the fold."""
+        tb = _make_toolbar(("prev", "next", "rot_l", "rot_r", "undo", "redo", "source"))
+        tb.set_frame("a_long_file_name_of_a_scan.tif")
+        activate, zooms = tb._activate_layout, iter(range(110, 10_000))
+
+        def resize_the_canvas():
+            activate()
+            tb._zoom_percent = next(zooms)
+            tb._refresh_zoom_readout()
+
+        for width in (300, 900, 420, 1400):
+            with patch.object(tb, "_activate_layout", resize_the_canvas):
+                tb.set_available_width(width)
+            shown = [w.isHidden() for w in (tb.title_label, tb.btn_zoom, *tb._row_widgets.values())]
+            tb._relayout()
+            self.assertEqual(shown, [w.isHidden() for w in (tb.title_label, tb.btn_zoom, *tb._row_widgets.values())], width)
+
+    def test_the_update_button_makes_its_room(self):
+        tb = _make_toolbar(("prev", "next", "undo", "redo", "source"), menu_bar=True)
+        tb.set_frame("a.tif")
+        tb.set_available_width(2000)
+        tb.set_available_width(tb._bar_width())
+        tb.set_update_available("9.9.9")
+        self.assertLessEqual(tb._bar_width(), tb._available_width)
+
+    def test_a_longer_view_name_makes_its_room(self):
+        tb = _make_toolbar(("prev", "next", "undo", "redo", "source"))
+        tb.set_frame("a.tif")
+        tb.set_available_width(2000)
+        tb.set_available_width(tb._bar_width())
+        self.assertFalse(tb.btn_undo.isHidden())
+        tb.session.state.flatfield_peek = True
+        tb._sync_view_state()
+        self.assertLessEqual(tb._bar_width(), tb._available_width)
 
     def test_ring_around_is_not_in_the_toolbar(self):
         tb = _make_toolbar()
@@ -264,11 +332,21 @@ class TestCanvasToolbarResponsive(unittest.TestCase):
                 self.assertTrue(action.isCheckable())
                 self.assertEqual(action.icon().cacheKey(), tb._overlay_actions[flag].icon().cacheKey())
 
-    def test_panel_toggles_are_not_checkable(self):
-        """An open panel is the resting state; the accent fill means armed."""
+    def test_the_view_menu_shows_and_hides_the_strip_and_the_controls(self):
         tb = _make_toolbar()
-        self.assertFalse(tb.btn_toggle_strip.isCheckable())
-        self.assertFalse(tb.btn_toggle_right.isCheckable())
+        with unittest.mock.patch.object(tb, "_run") as run:
+            tb._ov_strip_action.trigger()
+            tb._ov_controls_action.trigger()
+        self.assertEqual([call.args for call in run.call_args_list], [("toggle_film_strip",), ("toggle_right_panel",)])
+
+    def test_beside_a_menu_bar_there_is_no_overflow_and_an_update_gets_a_button(self):
+        for menu_bar in (True, False):
+            tb = _make_toolbar(menu_bar=menu_bar)
+            self.assertEqual(tb.btn_overflow.isHidden(), menu_bar)
+            self.assertTrue(tb.btn_update.isHidden())
+            tb.set_update_available("9.9.9")
+            self.assertEqual(tb.btn_update.isHidden(), not menu_bar)
+            self.assertIn("9.9.9", tb.btn_update.toolTip())
 
     def test_every_keyed_overflow_item_shows_its_key(self):
         tb = _make_toolbar()
@@ -290,7 +368,7 @@ class TestCanvasToolbarResponsive(unittest.TestCase):
         responsive collapse hid, so a control moving into the row (e.g. a side panel
         toggle freeing up width) made it vanish from the menu too. The menu must stay
         complete regardless of how much of the row is currently collapsed."""
-        tb = _make_toolbar()
+        tb = _make_toolbar(_LONG_ROW)
         tb.show()
         QApplication.processEvents()
 
@@ -301,7 +379,7 @@ class TestCanvasToolbarResponsive(unittest.TestCase):
                 self.assertTrue(action.isVisible(), f"{action.text()!r} hidden from overflow at width {canvas_w}")
 
     def test_narrow_canvas_still_shows_row_controls_via_overflow(self):
-        tb = _make_toolbar()
+        tb = _make_toolbar(_LONG_ROW)
         tb.show()
         QApplication.processEvents()
 
@@ -344,13 +422,18 @@ class TestToolbarCustomization(unittest.TestCase):
                 "loupe",
             ]
         )
-        migrated = ["prev", "position", "next", "zoom", "undo", "source", "overlays"]
-        self.assertEqual(load_toolbar_items(repo), migrated)
-        repo.save_global_setting.assert_called_once_with("toolbar_items", migrated)
+        self.assertEqual(load_toolbar_items(repo), ["prev", "next", "undo", "source", "overlays"])
+        repo.save_global_setting.assert_called_once()
+        # A second start finds nothing left to fold.
+        saved = repo.save_global_setting.call_args.args[1]
+        again = _repo(saved)
+        self.assertEqual(load_toolbar_items(again), ["prev", "next", "undo", "source", "overlays"])
+        again.save_global_setting.assert_not_called()
 
-    def test_a_removed_frame_counter_stays_removed(self):
-        repo = _repo(["prev", "next", "zoom"])
-        self.assertEqual(load_toolbar_items(repo), ["prev", "next", "zoom"])
+    def test_the_frame_counter_and_the_zoom_leave_a_stored_row(self):
+        """The header always shows both on its left."""
+        repo = _repo(["prev", "position", "next", "zoom"])
+        self.assertEqual(load_toolbar_items(repo), ["prev", "next"])
         repo.save_global_setting.assert_not_called()
 
     def test_a_stored_row_gets_tools_once_before_undo(self):
@@ -386,7 +469,7 @@ class TestToolbarCustomization(unittest.TestCase):
         self.assertTrue(tb.btn_next.isHidden())
 
     def test_a_separator_sits_at_every_visible_category_boundary(self):
-        tb = _make_toolbar()
+        tb = _make_toolbar(_LONG_ROW)
         tb.show()
         tb.set_available_width(2000)
         QApplication.processEvents()
@@ -397,7 +480,7 @@ class TestToolbarCustomization(unittest.TestCase):
         self.assertEqual(visible_separators, boundaries)
 
     def test_no_dangling_separator_once_the_row_collapses(self):
-        tb = _make_toolbar()
+        tb = _make_toolbar(_LONG_ROW)
         tb.show()
         QApplication.processEvents()
 
@@ -410,8 +493,8 @@ class TestToolbarCustomization(unittest.TestCase):
             self.assertFalse(visible[0][1], f"row starts with a separator at width {canvas_w}")
             self.assertFalse(visible[-1][1], f"row ends with a separator at width {canvas_w}")
 
-    def test_collapse_keeps_navigation_zoom_and_view_longest(self):
-        tb = _make_toolbar()
+    def test_collapse_keeps_navigation_and_what_the_canvas_shows_longest(self):
+        tb = _make_toolbar(_LONG_ROW)
         tb.show()
         QApplication.processEvents()
 
@@ -420,13 +503,23 @@ class TestToolbarCustomization(unittest.TestCase):
         visible = [i for i in tb._item_ids if not tb._row_widgets[i].isHidden()]
         self.assertLess(len(visible), len(tb._item_ids))
         self.assertIn("prev", visible)
-        self.assertIn("zoom", visible)
+        self.assertIn("source", visible)
         self.assertNotIn("flip_v", visible)
 
+    def test_the_photos_name_and_zoom_fold_after_every_control(self):
+        tb = _make_toolbar(_LONG_ROW)
+        tb.set_frame("a_rather_long_file_name_0001.tif")
+        tb.show()
+        seen = []
+        for canvas_w in range(1600, 60, -20):
+            tb.set_available_width(canvas_w)
+            state = (_visible_item_count(tb) > 0, not tb.btn_zoom.isHidden(), not tb.title_label.isHidden())
+            if not seen or seen[-1] != state:
+                seen.append(state)
+        self.assertEqual(seen, [(True, True, True), (False, True, True), (False, False, True), (False, False, False)])
+
     def test_menu_actions_on_the_row_hide_before_the_stock_controls(self):
-        tb = _make_toolbar()
-        tb._item_ids = ["copy", *DEFAULT_TOOLBAR_IDS]
-        tb._rebuild_row()
+        tb = _make_toolbar(("copy", *_LONG_ROW))
         tb.show()
         QApplication.processEvents()
 
@@ -441,7 +534,7 @@ class TestToolbarCustomization(unittest.TestCase):
         tb.set_available_width(tb._bar_width() - 1)
         QApplication.processEvents()
         self.assertTrue(tb.btn_copy.isHidden())
-        self.assertTrue(all(not tb._row_widgets[i].isHidden() for i in DEFAULT_TOOLBAR_IDS))
+        self.assertTrue(all(not tb._row_widgets[i].isHidden() for i in _LONG_ROW))
 
     def test_every_item_can_be_put_on_the_row(self):
         tb = _make_toolbar()
@@ -461,15 +554,43 @@ class TestToolbarCustomization(unittest.TestCase):
         tb.controller.revert_frame_to_roll.assert_called_once()
 
     def test_editing_the_toolbar_saves_and_rebuilds(self):
-        tb = _make_toolbar()
+        tb = _make_toolbar(_LONG_ROW)
         with unittest.mock.patch("negpy.desktop.view.widgets.favourites_dialog.FavouritesDialog") as dialog_cls:
             dialog = dialog_cls.return_value
             dialog.exec.return_value = QDialog.DialogCode.Accepted
             dialog.selected_ids.return_value = ["next", "prev"]
             tb.open_toolbar_editor()
 
-        tb.session.repo.save_global_setting.assert_called_once_with("toolbar_items", ["next", "prev"])
+        saved = tb.session.repo.save_global_settings.call_args.args[0]
+        self.assertEqual(saved["toolbar_items"], ["next", "prev"])
+        # What was left out must not come back at the next start.
+        restarted = MagicMock()
+        restarted.get_global_setting.side_effect = lambda key, default=None: saved.get(key, default)
+        self.assertEqual(load_toolbar_items(restarted), ["next", "prev"])
         self.assertEqual(_row_order(tb), ["next", "prev"])
+
+    def test_a_button_the_editor_adds_looks_like_the_others(self):
+        tb = _make_toolbar()
+        with unittest.mock.patch("negpy.desktop.view.widgets.favourites_dialog.FavouritesDialog") as dialog_cls:
+            dialog_cls.return_value.exec.return_value = QDialog.DialogCode.Accepted
+            dialog_cls.return_value.selected_ids.return_value = ["next", "tools", "source", "overlays"]
+            tb.open_toolbar_editor()
+
+        self.assertTrue(tb.btn_tools.isFlat() and tb.overlays_menu.isFlat())
+        for ground in (THEME.canvas_bg_black, THEME.canvas_bg_white):
+            tb.set_ground(ground)
+            image = tb.btn_next.icon().pixmap(32).toImage()
+            pixels = (image.pixelColor(x, y) for x in range(image.width()) for y in range(image.height()))
+            ink = next(color for color in pixels if color.alpha() == 255)
+            self.assertGreaterEqual(contrast(ink.name(), bar_inks(ground).track), 4.4, ground)
+
+    def test_only_a_bar_with_a_more_menu_names_one(self):
+        for menu_bar in (True, False):
+            tb = _make_toolbar(menu_bar=menu_bar)
+            with unittest.mock.patch("negpy.desktop.view.widgets.favourites_dialog.FavouritesDialog") as dialog_cls:
+                dialog_cls.return_value.exec.return_value = QDialog.DialogCode.Rejected
+                tb.open_toolbar_editor()
+            self.assertEqual("⋯" in dialog_cls.call_args.kwargs["hint"], not menu_bar)
 
     def test_a_cancelled_edit_changes_nothing(self):
         tb = _make_toolbar()
@@ -478,6 +599,7 @@ class TestToolbarCustomization(unittest.TestCase):
             tb.open_toolbar_editor()
 
         tb.session.repo.save_global_setting.assert_not_called()
+        tb.session.repo.save_global_settings.assert_not_called()
         self.assertEqual(_row_order(tb), list(DEFAULT_TOOLBAR_IDS))
 
     def test_the_overflow_menu_stays_complete_with_an_empty_row(self):
@@ -799,6 +921,7 @@ class TestZoomButton(unittest.TestCase):
         tb = _make_toolbar()
         tb.controller.canvas = MagicMock()
         tb.controller.canvas.current_zoom_percent.return_value = percent
+        tb.set_frame("a.tif")
         return tb
 
     def test_reads_out_the_true_zoom(self):
@@ -821,6 +944,18 @@ class TestZoomButton(unittest.TestCase):
             tb._on_zoom_changed(1.0)
         relayout.assert_called()
 
+    def test_with_no_frame_open_or_the_light_table_up_there_is_no_zoom_to_read(self):
+        tb = self._toolbar_at(65)
+        tb._on_zoom_changed(1.0)
+        tb.set_light_table(True)
+        tb._update_ui_state()
+        self.assertEqual(tb.btn_zoom.text(), "")
+        tb.set_light_table(False)
+        tb._update_ui_state()
+        self.assertEqual(tb.btn_zoom.text(), "65%")
+        tb.set_frame("")
+        self.assertEqual(tb.btn_zoom.text(), "")
+
     def test_a_preset_sets_that_zoom(self):
         tb = self._toolbar_at(65)
         preset = next(a for a in tb.btn_zoom.choice_menu.actions() if a.text() == "200%")
@@ -839,7 +974,9 @@ class TestFrameCounter(unittest.TestCase):
         tb.session.asset_model.actual_to_display.return_value = 1
         tb.session.asset_model.rowCount.return_value = 5
         tb._update_ui_state()
-        self.assertEqual(tb.position_label.text(), "2 / 5")
+        self.assertEqual(tb.btn_zoom.text(), "2 / 5")
+        tb.set_frame("a.tif")
+        self.assertEqual(tb.btn_zoom.text(), "2 / 5 · 100%")
 
 
 class TestViewChooser(unittest.TestCase):
@@ -894,7 +1031,7 @@ class TestViewChooser(unittest.TestCase):
 
 class TestExportMirror(unittest.TestCase):
     def _mirrored(self):
-        tb = _make_toolbar()
+        tb = _make_toolbar(_LONG_ROW)
         source = QPushButton()
         source.setToolTip("Export the current frame")
         menu = QMenu()
@@ -942,8 +1079,8 @@ class TestExportMirror(unittest.TestCase):
         repo = _repo(["source", "overlays"], added=("tools", "average"))
         self.assertEqual(load_toolbar_items(repo), ["source", "export", "overlays"])
 
-    def test_on_the_stock_row_and_hideable(self):
-        self.assertIn("export", DEFAULT_TOOLBAR_IDS)
+    def test_the_stock_row_leaves_it_to_the_export_tab_and_edit_toolbar_adds_it(self):
+        self.assertNotIn("export", DEFAULT_TOOLBAR_IDS)
         self.assertIn("export", TOOLBAR_ITEM_BY_ID)
 
 
@@ -1064,64 +1201,121 @@ class TestToolRow(unittest.TestCase):
 
 class TestModes(unittest.TestCase):
     def _with_roll_row(self):
-        from PyQt6.QtWidgets import QPushButton, QWidget
+        from PyQt6.QtWidgets import QHBoxLayout, QPushButton, QWidget
 
         tb = _make_toolbar()
         row = QWidget()
-        row.button = QPushButton(row)
+        row.button = QPushButton()
+        QHBoxLayout(row).addWidget(row.button)
         tb.set_roll_row(row)
         return tb, row
 
-    def test_roll_mode_swaps_the_photo_row_for_the_strip_row_and_is_saved(self):
+    def test_the_roll_row_takes_the_header_until_it_closes(self):
         tb, row = self._with_roll_row()
-        self.assertFalse(tb._view_row.isHidden())
-        self.assertTrue(row.isHidden())
+        hud = QWidget()
+        tb.set_hud(hud)
+        tb.set_frame("a.tif")
+        tb.resize(1200, tb.height())
+        tb.show()
+        self.assertFalse(tb._view_row.isHidden() or hud.isHidden())
+        self.assertFalse(row.isVisible())
 
-        tb.mode_switch.setCurrentIndex(1)
-
-        self.assertEqual(tb.mode(), "roll")
-        self.assertTrue(tb._view_row.isHidden())
-        self.assertFalse(row.isHidden())
-        tb.session.repo.save_global_setting.assert_called_with("toolbar_mode", "roll")
-
-    def test_the_search_gives_back_the_row_it_replaced(self):
-        tb, _row = self._with_roll_row()
-        tb.set_mode("roll", for_search=True)
-        tb.set_mode("roll", for_search=True)
-        self.assertEqual(tb.mode(), "roll")
-        tb.leave_search_mode()
-        self.assertEqual(tb.mode(), "photo")
-        tb.session.repo.save_global_setting.assert_called_with("toolbar_mode", "photo")
-
-        # Already in the Roll row, or switched there by hand since: the row stays.
         tb.set_mode("roll")
-        tb.set_mode("roll", for_search=True)
-        tb.leave_search_mode()
         self.assertEqual(tb.mode(), "roll")
-        tb.set_mode("photo")
-        tb.set_mode("roll", for_search=True)
-        tb.toggle_mode()
-        tb.toggle_mode()
-        tb.leave_search_mode()
-        self.assertEqual(tb.mode(), "roll")
-        tb.set_mode("photo")
-        tb.set_mode("roll", for_search=True)
-        tb.keep_search_mode()
-        tb.leave_search_mode()
-        self.assertEqual(tb.mode(), "roll")
+        self.assertTrue(row.isVisible())
+        for widget in (tb._view_row, tb.title_label, tb.btn_zoom, hud):
+            self.assertTrue(widget.isHidden())
+        QApplication.processEvents()
+        self.assertGreater(tb._rows.width(), tb.width() * 0.8, "the filter box takes the room")
+        # It is up for a moment only, so the next start shows the photo's row.
+        tb.session.repo.save_global_setting.assert_not_called()
+
+        tb.filter_toggled.connect(lambda: tb.set_mode("photo"))
+        tb.btn_roll_close.click()
+        self.assertEqual(tb.mode(), "photo")
+        self.assertFalse(row.isVisible())
+        for widget in (tb._view_row, tb.title_label, tb.btn_zoom, hud):
+            self.assertFalse(widget.isHidden())
 
     def test_an_armed_tool_outranks_the_roll_row(self):
         tb, row = self._with_roll_row()
+        tb.show()
         tb.set_mode("roll")
         tb.session.state.active_tool = ToolMode.DUST_PICK
         tb._sync_tool_row()
-        self.assertTrue(row.isHidden())
+        self.assertFalse(row.isVisible())
         self.assertFalse(tb._tool_row.isHidden())
 
         tb.session.state.active_tool = ToolMode.NONE
         tb._sync_tool_row()
-        self.assertFalse(row.isHidden())
+        self.assertTrue(row.isVisible())
         self.assertTrue(tb._view_row.isHidden())
+
+    def test_the_roll_row_opens_over_a_tool_or_an_overlay_and_gives_the_header_back(self):
+        """Else the filter box takes the typing while nothing shows it."""
+        for arm in ({"active_tool": ToolMode.CROP_MANUAL}, {"zones_overlay": True}, {"average_peek": True}):
+            with self.subTest(arm=arm):
+                tb, row = self._with_roll_row()
+                tb.show()
+                shown = []
+                tb.roll_row_changed.connect(shown.append)
+                for key, value in arm.items():
+                    setattr(tb.session.state, key, value)
+                tb._sync_tool_row()
+                canvas_row = next(r for r in (tb._tool_row, tb._zone_row, tb._average_row) if not r.isHidden())
+                self.assertFalse(tb.roll_row_shown())
+
+                tb.set_mode("roll")
+                self.assertTrue(tb.roll_row_shown() and row.isVisible())
+                self.assertTrue(canvas_row.isHidden())
+                tb.set_mode("photo")
+                self.assertFalse(canvas_row.isHidden())
+                self.assertFalse(tb.roll_row_shown())
+                self.assertEqual(shown, [True, False])
+
+    def test_a_tool_armed_over_the_open_roll_row_gets_the_header(self):
+        tb, _row = self._with_roll_row()
+        tb.session.state.active_tool = ToolMode.CROP_MANUAL
+        tb._sync_tool_row()
+        tb.set_mode("roll")
+        tb.session.state.active_tool = ToolMode.DUST_PICK  # from one tool to the next
+        tb._sync_tool_row()
+        self.assertFalse(tb._tool_row.isHidden())
+        self.assertFalse(tb.roll_row_shown())
+
+    def test_the_zoom_menu_is_off_on_the_light_table(self):
+        tb, _row = self._with_roll_row()
+        self.assertTrue(tb.btn_zoom.isEnabled())
+        tb.set_light_table(True)
+        self.assertFalse(tb.btn_zoom.isEnabled())
+        tb.set_light_table(False)
+        self.assertTrue(tb.btn_zoom.isEnabled())
+
+    def test_the_light_tables_menu_opens_below_its_button(self):
+        from negpy.desktop.view.main_window import MainWindow
+
+        tb, _row = self._with_roll_row()
+        tb.set_light_table(True)
+        tb.show()
+        window = MagicMock(spec=MainWindow)
+        window.file_browser = MagicMock()
+        with patch.object(tb, "window", lambda: window):
+            tb._show_frame_menu()
+        at = window.file_browser.build_frame_menu.return_value.exec.call_args.args[0]
+        button = tb.btn_lt_more
+        self.assertGreaterEqual(at.y(), button.mapToGlobal(button.rect().center()).y())
+
+    def test_the_filter_buttons_ask_for_the_roll_row(self):
+        tb, _row = self._with_roll_row()
+        asked = []
+        tb.filter_toggled.connect(lambda: asked.append(True))
+        tb.btn_lt_filter.click()
+        self.assertEqual(asked, [True])
+
+        tb.set_filtering(True)
+        self.assertTrue(tb.btn_lt_filter.property("filtering"))
+        tb.set_filtering(False)
+        self.assertFalse(tb.btn_lt_filter.property("filtering"))
 
     def test_the_light_table_swaps_the_photo_row_for_its_own(self):
         tb, row = self._with_roll_row()
@@ -1131,7 +1325,7 @@ class TestModes(unittest.TestCase):
 
         tb.set_mode("roll")
         self.assertTrue(tb._light_table_row.isHidden())
-        self.assertFalse(row.isHidden())
+        self.assertFalse(row.parentWidget().isHidden())
 
         tb.set_mode("photo")
         tb.set_light_table(False)
@@ -1195,13 +1389,6 @@ class TestModes(unittest.TestCase):
         self.assertEqual((slider.value(), slider._min, slider.default_value(), slider._max), (6, 2, 5, 10))
         self.assertEqual(emitted, [])
 
-    def test_the_saved_mode_comes_back(self):
-        controller = _make_toolbar().controller
-        controller.session.repo.get_global_setting.side_effect = lambda key, default=None: "roll" if key == "toolbar_mode" else default
-        tb = ActionToolbar(controller)
-        self.assertEqual(tb.mode(), "roll")
-        self.assertEqual(tb.mode_switch.currentIndex(), 1)
-
     def test_reveal_switches_to_the_row_holding_the_control(self):
         tb, row = self._with_roll_row()
         tb.reveal(row.button)
@@ -1233,15 +1420,16 @@ class TestToolsMenu(unittest.TestCase):
         headers = [a.defaultWidget().text() for a in tb.btn_tools.choice_menu.actions() if isinstance(a, QWidgetAction)]
         self.assertEqual(headers, ["ANALYSIS", "CROP", "STRAIGHTEN", "METERING", "FILTRATION", "DODGE & BURN", "RETOUCH"])
 
-    def test_tools_is_on_the_stock_row_and_collapses(self):
+    def test_the_stock_row_leaves_the_tools_to_the_panel_and_edit_toolbar_adds_them(self):
         from negpy.desktop.view.canvas.toolbar import _COLLAPSE_ORDER
 
-        self.assertIn("tools", DEFAULT_TOOLBAR_IDS)
+        self.assertNotIn("tools", DEFAULT_TOOLBAR_IDS)
+        self.assertIn("tools", TOOLBAR_ITEM_BY_ID)
         self.assertIn("tools", _COLLAPSE_ORDER)
 
     def test_an_item_runs_the_tools_shortcut_action(self):
         tb = _make_toolbar()
-        with unittest.mock.patch.object(tb, "_arm_tool") as arm:
+        with unittest.mock.patch.object(tb, "_run") as arm:
             heal = next(a for a in self._items(tb.btn_tools.choice_menu) if a.text().startswith("Heal"))
             heal.trigger()
         arm.assert_called_once_with("pick_dust")
@@ -1381,6 +1569,17 @@ class TestProofRow(unittest.TestCase):
         self.assertFalse(tb.proof_name.isHidden() or tb.proof_region.isHidden())
         self.assertTrue(tb.btn_proof_routing.isHidden())
 
+    def test_the_photos_zoom_and_name_give_way_before_the_proofs_controls(self):
+        tb = self._proof_up(ProofKind.COLOR)
+        tb.title_label.setText("Frame_01.tif")
+        tb.btn_zoom.setText("1 / 5 · 48%")
+        tb.set_available_width(5000)
+        shown = []
+        for _ in range(3):
+            shown.append(tuple(not w.isHidden() for w in (tb.btn_zoom, tb.title_label, tb.proof_name)))
+            tb.set_available_width(tb._bar_width() - 1)
+        self.assertEqual(shown, [(True, True, True), (False, True, True), (False, False, True)])
+
     def test_a_click_on_the_row_leaves_the_keys_with_the_view(self):
         tb = self._proof_up()
         for btn in (tb.btn_proof_routing, tb.btn_proof_undo, tb.btn_proof_keep, tb.btn_proof_close):
@@ -1410,11 +1609,13 @@ def _shown(tb: ActionToolbar, width: int = 1600) -> ActionToolbar:
     return tb
 
 
-def test_the_bar_has_one_track_for_the_photo_and_one_for_the_window():
-    from PyQt6.QtCore import QPoint, QRect
+def test_the_header_has_one_track_for_the_photo_and_one_for_the_window():
+    from PyQt6.QtCore import QRect
     from PyQt6.QtWidgets import QAbstractButton
 
-    tb = _shown(_make_toolbar())
+    tb = _make_toolbar(_LONG_ROW)
+    tb.set_frame("a.tif")
+    _shown(tb)
     tracks, dividers = tb._tracks()
 
     def rect(w):
@@ -1422,22 +1623,28 @@ def test_the_bar_has_one_track_for_the_photo_and_one_for_the_window():
 
     photo, window = tracks
     assert all(photo.contains(rect(b)) for b in tb._view_row.findChildren(QAbstractButton) if b.isVisible())
-    assert window.contains(rect(tb.btn_overflow)) and window.contains(rect(tb.btn_toggle_right))
-    assert not any(t.intersects(rect(tb.mode_switch)) for t in tracks)
+    assert window.contains(rect(tb.btn_light_table)) and window.contains(rect(tb.btn_overflow))
+    assert not any(t.intersects(rect(w)) for t in tracks for w in (tb.title_label, tb.btn_zoom))
     assert dividers and all(photo.intersects(d) or window.intersects(d) for d in dividers)
     assert tb.btn_tools.isFlat() and not tb.btn_tool_done.isFlat()
     tb.close()
 
 
-def test_the_bar_reads_on_every_canvas_background():
+def test_the_header_reads_on_every_canvas_background():
     from negpy.desktop.view.canvas.toolbar import CANVAS_COLORS
-    from negpy.desktop.view.styles.templates import bar_inks, contrast
+    from negpy.desktop.view.styles.templates import bar_inks, contrast, ink_on
+    from negpy.desktop.view.styles.theme import THEME
 
-    tb = _shown(_make_toolbar())
+    tb = _make_toolbar(_LONG_ROW)
+    tb.set_frame("a.tif")
+    _shown(tb)
     for ground, *_ in CANVAS_COLORS:
         inks = bar_inks(ground)
         assert contrast(inks.ink, inks.track) >= 4.5 and contrast(inks.dim, inks.track) >= 4.5, ground
         tb.set_ground(ground)
+        for label, color in ((tb.title_label, THEME.text_primary), (tb.btn_zoom, THEME.text_secondary)):
+            ink = ink_on(color, ground)
+            assert ink in label.styleSheet() and contrast(ink, ground) >= 4.5, ground
         image = tb.grab().toImage()
         for track in tb._tracks()[0]:
             y = track.center().y()
@@ -1448,7 +1655,7 @@ def test_the_bar_reads_on_every_canvas_background():
     tb.close()
 
 
-def test_a_dialog_of_the_bar_keeps_the_panel_colors():
+def test_a_dialog_of_the_header_keeps_the_panel_colors():
     """A dialog inherits its parent's style sheet, and the canvas background does not reach it."""
     from PyQt6.QtWidgets import QDialog, QHBoxLayout
 
@@ -1472,14 +1679,13 @@ def test_a_dialog_of_the_bar_keeps_the_panel_colors():
 
 def test_a_roll_of_one_frame_has_no_frame_counter():
     tb = _make_toolbar()
+    tb.set_frame("a.tif")
     tb.session.asset_model.rowCount.return_value = 1
     tb._update_ui_state()
-    _shown(tb)
-    assert tb.position_label.isHidden()
+    assert tb.btn_zoom.text() == "100%"
     tb.session.asset_model.rowCount.return_value = 3
     tb._update_ui_state()
-    assert not tb.position_label.isHidden() and tb.position_label.text() == "1 / 3"
-    tb.close()
+    assert tb.btn_zoom.text() == "1 / 3 · 100%"
 
 
 def test_the_average_peek_shows_its_row_and_right_click_turns_every_average_on(qapp):
@@ -1569,3 +1775,115 @@ def test_the_bar_average_button_opens_the_row_and_right_click_writes_all(qapp):
         QTest.mouseClick(tb.btn_average, Qt.MouseButton.RightButton)
     # Cast waits for a neutral axis, so right-click leaves it out.
     tb.controller.set_roll_average.assert_called_with(use_luma_average=True, use_color_average=True)
+
+
+def test_the_zoom_shows_that_it_can_be_pressed_on_every_background(qapp):
+    from negpy.desktop.view.canvas.toolbar import CANVAS_COLORS
+
+    tb = _make_toolbar()
+    tb.set_frame("a.tif")
+    tb.resize(900, tb.height())
+    tb.move(0, 400)  # the mouse goes to the oldest window at its place, and other tests leave some at the top
+    tb.show()
+    tb.activateWindow()
+    zoom = tb.btn_zoom
+    qapp.processEvents()
+    zoom.clearFocus()  # the first button of a window gets its focus
+
+    def looks():
+        return zoom.grab().toImage()
+
+    for color, _rgb, _name in CANVAS_COLORS:
+        tb.set_ground(color)
+        assert looks().pixelColor(6, 6).alpha() == 0, color
+        QTest.mouseMove(zoom, QPoint(9, 9))
+        QTest.qWait(5)
+        assert looks().pixelColor(6, 6).alpha() > 0, color
+        QTest.mouseMove(tb, QPoint(2, 2))
+        QTest.qWait(5)
+        edge = zoom.width() // 2, 0
+        assert looks().pixelColor(*edge).alpha() == 0, color
+        zoom.setFocus(Qt.FocusReason.TabFocusReason)
+        assert looks().pixelColor(*edge).alpha() > 0, color
+        zoom.clearFocus()
+    tb.close()
+
+
+def test_the_tool_hint_gives_way_before_the_zoom_and_the_name(qapp):
+    tb = _make_toolbar()
+    tb.set_frame("a.tif")
+    tb.show()
+    tb.session.state.active_tool = ToolMode.DUST_PICK
+    tb._sync_tool_row()
+    parts = (tb.tool_hint, tb.btn_zoom, tb.title_label)
+    gone = []
+    for width in range(1600, 300, -10):
+        tb.set_available_width(width)
+        gone += [part for part in parts if part.isHidden() and part not in gone]
+    assert gone == list(parts)
+    tb.close()
+
+
+def test_a_longer_hint_and_a_wider_range_make_their_room(qapp):
+    tb = _make_toolbar()
+    tb.set_frame("a.tif")
+    tb.session.state.active_tool = ToolMode.CLONE
+    tb.session.state.clone_picking = True
+    tb._sync_tool_row()
+    tb.set_available_width(5000)
+    tb.set_available_width(tb._bar_width())
+    assert not tb.tool_hint.isHidden()
+    tb.session.state.clone_picking = False
+    tb._sync_tool_row()
+    assert tb._bar_width() <= tb._available_width
+
+    tb.session.state.active_tool = ToolMode.NONE
+    tb._sync_tool_row()
+    tb.show()
+    tb.set_light_table(True)
+    tb.set_frames_per_row(4, 1, 5, 9)
+    qapp.processEvents()
+    tb.set_available_width(5000)
+    tb.set_available_width(tb._bar_width())
+    assert not tb.title_label.isHidden()
+    tb.set_frames_per_row(4, 1, 5, 1000)
+    qapp.processEvents()  # the row measures the slider again
+    assert tb._bar_width() <= tb._available_width
+    tb.set_frames_per_row(4, 1, 5, 9)
+    qapp.processEvents()
+    assert not tb.selection_count.isHidden(), "and gives it back"
+    tb.close()
+
+
+def test_the_icons_of_a_row_are_one_size(qapp):
+    tb = _make_toolbar()
+    row = [btn for btn in tb._light_table_row.findChildren(QAbstractButton) if not btn.icon().isNull()]
+    assert tb.btn_lt_filter in row
+    assert {btn.iconSize().width() for btn in (*row, tb.tool_name, tb.btn_tool_undo, tb.btn_tool_done)} == {BAR_ICON_SIZE}
+
+
+def test_with_nothing_open_the_photos_buttons_are_off(qapp):
+    tb = _make_toolbar()
+    for files, on in (([], False), ([{"name": "a.tif"}], True)):
+        tb.session.state.uploaded_files = files
+        tb._update_ui_state()
+        assert tb.source_choice.isEnabled() is on
+        assert tb.btn_light_table.isEnabled() is on
+    # A Light Table that loses its last frame can still be left.
+    tb.set_light_table(True)
+    tb.session.state.uploaded_files = []
+    tb._update_ui_state()
+    assert tb.btn_light_table.isEnabled()
+
+
+def test_the_header_ends_where_the_drag_line_ends(qapp):
+    from negpy.desktop.view.styles.templates import BAR_TRACK_PAD
+    from negpy.desktop.view.styles.theme import THEME
+
+    for menu_bar in (True, False):
+        tb = _make_toolbar(menu_bar=menu_bar)
+        tb.resize(900, tb.height())
+        tb.show()
+        track = tb._tracks()[0][-1]
+        assert tb.width() - (track.x() + track.width() + math.ceil(BAR_TRACK_PAD)) == 3 * THEME.space_md
+        tb.close()

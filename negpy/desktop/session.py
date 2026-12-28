@@ -335,7 +335,7 @@ class AppState:
     # Densitometer reading in a chip beside the pointer. A persisted preference.
     cursor_probe: bool = False
     # Canvas strip frame info: 0 off, 1 basic, 2 full (hud.INFO_*). A persisted preference.
-    canvas_info_level: int = 1
+    canvas_info_level: int = 0
 
     # Printing notes: the dodge/burn map and print recipe over the frame. Display-only and
     # session-only, never persisted.
@@ -1188,7 +1188,7 @@ class DesktopSessionManager(QObject):
         self.state.cursor_probe = bool(self.repo.get_global_setting("cursor_probe", False))
         style = self.repo.get_global_setting("zones_style", "false_color")
         self.state.zones_style = style if style in ZONE_STYLES else "false_color"
-        self.state.canvas_info_level = int(self.repo.get_global_setting("canvas_info_level", 1) or 0) % 3
+        self.state.canvas_info_level = int(self.repo.get_global_setting("canvas_info_level", 0) or 0) % 3
 
         saved_sticky_zoom = self.repo.get_global_setting("sticky_zoom")
         if saved_sticky_zoom is not None:

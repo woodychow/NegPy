@@ -336,6 +336,7 @@ class TestZonePlacementLifecycle(unittest.TestCase):
 
         window = MagicMock()
         window.light_table_active.return_value = False
+        window.toolbar.roll_row_shown.return_value = False
         window.canvas.overlay.cancel_in_progress.return_value = False
         self._place(0.5, 0.2)
         self._arm(7.0)
@@ -416,6 +417,7 @@ class TestZonePlacementLifecycle(unittest.TestCase):
 
         window = MagicMock()
         window.light_table_active.return_value = False
+        window.toolbar.roll_row_shown.return_value = False
         window.canvas.overlay.cancel_in_progress.return_value = False
         self._place(0.5, 0.2, zone=3.0)
         self.controller._is_rendering = False

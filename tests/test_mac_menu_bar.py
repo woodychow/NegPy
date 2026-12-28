@@ -14,9 +14,12 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QAction, QKeySequence
 from PyQt6.QtWidgets import QDialog, QMainWindow, QMenu, QWidget
 
+from negpy.desktop.view.canvas.toolbar import VIEW_SOURCES
 from negpy.desktop.view.mac_menu_bar import MacMenuBar, install_mac_menus
 from negpy.desktop.view.shortcut_registry import REGISTRY, default_bindings, set_current_bindings
 from negpy.desktop.view.window_menu import MENU_KEYS
+from negpy.domain.models import WorkspaceConfig
+from negpy.features.flatfield.models import FlatFieldConfig
 from negpy.kernel.system.version import ISSUES_PAGE
 
 
@@ -53,11 +56,20 @@ def window(qapp):
         clipboard=None,
         compare_mode=False,
         hq_preview=False,
+        **dict.fromkeys(("export_size_view", "negative_peek", "average_peek", "flat_peek", "embedded_peek", "flatfield_peek"), False),
+        config=WorkspaceConfig(),
+        zones_overlay=False,
+        clipping_overlay=False,
+        cursor_probe=False,
+        grain_focuser=False,
+        printing_notes=False,
+        canvas_info_level=0,
     )
     win.controller = MagicMock()
     win.controller.session.selection_is_open_frame.return_value = True
     win.controller.session.asset_model.rowCount.return_value = 1
     win.file_browser = MagicMock()
+    win.file_browser.hot_folder_action = QAction("Hot Folder", win, checkable=True)
     win.light_table_active = MagicMock(return_value=False)
     win.film_strip_expanded = MagicMock(return_value=True)
     win.reference_pane = QWidget()
@@ -75,7 +87,12 @@ def bar(window):
 
 
 def _items(menu: QMenu) -> list[QAction]:
-    return [a for a in menu.actions() if not a.isSeparator()]
+    """The menu's items and those of its submenus."""
+    return [item for a in menu.actions() if not a.isSeparator() for item in (_items(a.menu()) if a.menu() else [a])]
+
+
+def _submenu(menu: QMenu, text: str) -> QMenu:
+    return next(a.menu() for a in menu.actions() if a.menu() and a.text() == text)
 
 
 def _by_text(bar: MacMenuBar, text: str) -> QAction:
@@ -188,6 +205,10 @@ def test_file_edit_and_view_hold_their_items_and_keys(bar):
         "Add Folder…",
         "Import Folder as a Roll…",
         "-",
+        "Save as Virtual Roll…",
+        "Hot Folder",
+        "Unload All…",
+        "-",
         "Export Ctrl+E",
         "Contact Sheet…",
         "-",
@@ -217,12 +238,24 @@ def test_file_edit_and_view_hold_their_items_and_keys(bar):
         "Light Table",
         "Reference View",
         "HQ Preview",
+        "Peek",
+        "Overlays",
+        "Frame Info",
         "-",
         "Film Strip Ctrl+[",
         "Controls Ctrl+]",
         "-",
         f"Enter Full Screen {QKeySequence(MENU_KEYS['full_screen']).toString()}",
     ]
+    assert _layout(_submenu(bar.view_menu, "Peek")) == ["Export Size", "Negative", "Roll Average", "Flat Scan", "Embedded", "Flat Field"]
+    assert _layout(_submenu(bar.view_menu, "Overlays")) == [
+        "Zone Overlay",
+        "Clipping Overlay",
+        "Probe at Cursor",
+        "Grain Focuser",
+        "Printing Notes",
+    ]
+    assert _layout(_submenu(bar.view_menu, "Frame Info")) == ["Off", "Basic", "Full"]
 
 
 @pytest.fixture
@@ -240,6 +273,8 @@ def test_each_item_runs_its_action(bar, window, front):
     window.state.undo_index, window.state.max_history_index, window.state.clipboard = 1, 2, object()
     ids = {
         "Import Folder as a Roll…": "import_roll",
+        "Save as Virtual Roll…": "save_as_roll",
+        "Unload All…": "close_roll",
         "Export": "export",
         "Contact Sheet…": "contact_sheet",
         "Show in Finder": "show_in_folder",
@@ -257,6 +292,11 @@ def test_each_item_runs_its_action(bar, window, front):
         "Light Table": "toggle_light_table",
         "Reference View": "toggle_reference",
         "HQ Preview": "toggle_hq",
+        "Zone Overlay": "toggle_zones",
+        "Clipping Overlay": "toggle_clipping_overlay",
+        "Probe at Cursor": "toggle_cursor_probe",
+        "Grain Focuser": "toggle_grain_focuser",
+        "Printing Notes": "toggle_printing_notes",
         "Film Strip": "toggle_film_strip",
         "Controls": "toggle_right_panel",
     }
@@ -277,6 +317,7 @@ def test_each_item_runs_its_action(bar, window, front):
 def test_main_window_items_are_gray_while_another_window_is_in_front(bar, window, front):
     items = [a for menu in (bar.file_menu, bar.edit_menu, bar.view_menu) for a in _items(menu) if a is not bar.act_full_screen]
     window.state.undo_index, window.state.max_history_index, window.state.clipboard = 1, 2, object()
+    window.state.config = WorkspaceConfig(flatfield=FlatFieldConfig(profile_id="lens"))
     front(window)
     bar.file_menu.aboutToShow.emit()
     assert all(a.isEnabled() for a in items)
@@ -346,8 +387,9 @@ def test_an_opening_menu_grays_what_has_nothing_to_do(bar, window, front):
 def test_items_that_need_a_frame_are_gray_without_one(bar, window, front):
     front(window)
     on_frame = ["Export", "Show in Finder", "Move to Trash…", "Copy Settings", "Copy Settings + Bounds", "Reset Settings"]
-    on_canvas = ["Fit to Window", "Zoom 100%", "Zoom 200%", "Before / After"]
+    on_canvas = ["Fit to Window", "Zoom 100%", "Zoom 200%", "Before / After", "Zone Overlay", "Grain Focuser", "Printing Notes"]
     on_roll = ["Contact Sheet…", "Light Table"]
+    on_files = ["Save as Virtual Roll…", "Unload All…"]
     always = [
         "Add Files…",
         "Add Folder…",
@@ -355,13 +397,14 @@ def test_items_that_need_a_frame_are_gray_without_one(bar, window, front):
         "Find Frame or Roll",
         "Find Control or Action…",
         "HQ Preview",
+        "Basic",
         "Film Strip",
         "Controls",
     ]
     window.state.clipboard = object()
 
     bar.file_menu.aboutToShow.emit()
-    assert all(_enabled(bar, *on_frame, *on_canvas, *on_roll, *always, "Paste Settings…"))
+    assert all(_enabled(bar, *on_frame, *on_canvas, *on_roll, *on_files, *always, "Paste Settings…"))
 
     # The Light Table takes the canvas away; the frame is still open.
     window.light_table_active.return_value = True
@@ -382,7 +425,61 @@ def test_items_that_need_a_frame_are_gray_without_one(bar, window, front):
     window.state.uploaded_files = []
     window.controller.session.asset_model.rowCount.return_value = 0
     bar.view_menu.aboutToShow.emit()
-    assert not any(_enabled(bar, *on_roll)) and all(_enabled(bar, *always))
+    assert not any(_enabled(bar, *on_roll, *on_files)) and all(_enabled(bar, *always))
+
+
+def test_the_hot_folder_waits_for_a_frame_and_can_always_turn_off(bar, window, front):
+    front(window)
+    hot_folder = window.file_browser.hot_folder_action
+    item = _by_text(bar, "Hot Folder")
+    hot_folder.setEnabled(False)
+    bar.file_menu.aboutToShow.emit()
+    assert not item.isEnabled()
+
+    hot_folder.setEnabled(True)
+    bar.file_menu.aboutToShow.emit()
+    assert item.isEnabled() and not item.isChecked()
+    item.trigger()
+    assert hot_folder.isChecked()
+    bar.file_menu.aboutToShow.emit()
+    assert item.isChecked()
+
+
+def test_the_overlays_and_the_frame_info_level_show_what_is_on(bar, window, front):
+    front(window)
+    overlays, info = _submenu(bar.view_menu, "Overlays"), _submenu(bar.view_menu, "Frame Info")
+
+    def checked(menu) -> list[str]:
+        bar.view_menu.aboutToShow.emit()
+        return [a.text() for a in _items(menu) if a.isChecked()]
+
+    assert checked(overlays) == [] and checked(info) == ["Off"]
+    window.state.zones_overlay = window.state.printing_notes = True
+    window.state.canvas_info_level = 2
+    assert checked(overlays) == ["Zone Overlay", "Printing Notes"] and checked(info) == ["Full"]
+
+    _by_text(bar, "Basic").trigger()
+    window.controller.set_canvas_info_level.assert_called_once_with(1)
+
+    window.state.flat_peek = True
+    bar.view_menu.aboutToShow.emit()
+    assert _enabled(bar, "Zone Overlay", "Clipping Overlay", "Printing Notes") == [False, False, True]
+
+
+def test_every_peek_is_in_the_view_menu_and_shows_what_is_on(bar, window, front):
+    front(window)
+    peeks = _items(_submenu(bar.view_menu, "Peek"))
+    by_flag = dict(zip([source[0] for source in VIEW_SOURCES if source[0] not in ("", "compare_mode")], peeks, strict=True))
+    for flag, item in by_flag.items():
+        setattr(window.state, flag, True)
+        bar.view_menu.aboutToShow.emit()
+        assert [a for a in peeks if a.isChecked()] == [item]
+        setattr(window.state, flag, False)
+        # Flat Field needs a profile to check.
+        assert item.isEnabled() is (flag != "flatfield_peek")
+        if item.isEnabled():
+            item.trigger()
+            getattr(window.controller, "toggle_" + flag).assert_called_once_with()
 
 
 def test_a_search_that_hides_the_open_frame_grays_what_acts_on_a_selection(bar, window, front):

@@ -66,7 +66,7 @@ QPushButton {
     padding: 6px 12px;
 }
 
-/* setFlat: a sub-header row's icons, and the canvas bar's buttons, which sit in their
+/* setFlat: a sub-header row's icons, and the header's buttons, which sit in their
    group's track (ActionToolbar.paintEvent). */
 QPushButton:flat {
     background-color: transparent;
@@ -522,12 +522,12 @@ QFrame#toolbar_separator {
     background-color: @border_color;
 }
 
-/* The bar's row containers let the group tracks (ActionToolbar.paintEvent) show through. */
+/* The header's row containers let the group tracks (ActionToolbar.paintEvent) show through. */
 QWidget#toolbar_row {
     background: transparent;
 }
 
-/* In the canvas bar a group's track divides it from the next; the separator stays as the gap. */
+/* In the header a group's track divides it from the next; the separator stays as the gap. */
 QWidget#action_bar QFrame#toolbar_separator {
     color: transparent;
     background-color: transparent;
@@ -538,7 +538,7 @@ QToolButton#toolbar_overflow::menu-indicator {
     width: 0px;
 }
 
-/* A dropdown in the canvas bar's Roll row: a chevron after the icon, as on a MenuButton. */
+/* A dropdown in the header's Roll row: a chevron after the icon, as on a MenuButton. */
 QToolButton[dropdown="true"] {
     padding-right: 22px;
 }
@@ -553,7 +553,7 @@ QToolButton[dropdown="true"]::menu-indicator {
 }
 
 /* A QToolButton in a panel (the Library row) sits on the track surface, as a QPushButton does.
-   The plain QToolButton stays flat for the canvas bar, which draws its own tracks. */
+   The plain QToolButton stays flat for the header, which draws its own tracks. */
 QToolButton[boxed="true"] {
     background-color: @bg_input;
     border: 1px solid @border_primary;

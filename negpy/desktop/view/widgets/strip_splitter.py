@@ -41,15 +41,12 @@ class _StripHandle(QSplitterHandle):
 
     def resizeEvent(self, a0) -> None:  # noqa: N802
         """Qt's own way to a grab area larger than the handle: a margin that takes the mouse and shows what is below."""
-        grab = _GRAB if self.splitter().handleWidth() else 0
-        self.setContentsMargins(0, 0, 0, grab)
-        self.setAttribute(Qt.WidgetAttribute.WA_MouseNoMask, bool(grab))
+        self.setContentsMargins(0, 0, 0, _GRAB)
+        self.setAttribute(Qt.WidgetAttribute.WA_MouseNoMask)
         self.setMask(QRegion(self.contentsRect()))
 
     def paintEvent(self, a0) -> None:  # noqa: N802
         area = self.contentsRect()
-        if area.isEmpty():
-            return  # A folded strip has nothing to drag.
         p = QPainter(self)
         p.fillRect(area, QColor(self.splitter().ground))
         line = QRect(_LINE_INSET, area.top() + area.height() // 2, self.width() - 2 * _LINE_INSET, 1)

@@ -27,10 +27,11 @@ For the math behind each step, read [PIPELINE.md](PIPELINE.md).
 ### Screen layout
 
 *   **Canvas** (center): the picture. Scroll or pinch to zoom, drag to pan, and double-click to switch between fit and 100%. Right-click for view options, copy and paste of settings, resets and **Unload**.
-*   **Film Strip** (bottom): the open frames in one row. Drag the toolbar's top edge to resize it; `Ctrl+[` folds it away.
-*   **Toolbar** (under the canvas): **Photo** holds navigation, zoom, rotate, **Tools** (crop, pickers, masks, retouching), undo, the **Print** menu (Before / After and the peeks), **Roll Average**, **Export** and **Overlays**. **Export** does what the Export panel's button does, and its chevron picks the frames. **Roll** holds the Film Strip's import, filter, sort and roll actions. The **⋯** menu holds every action, **Preferences…** included.
+*   **Film Strip** (under the canvas): the open frames in one row. Drag the line above it to resize it; `Ctrl+[` hides it.
+*   **Header** (above the canvas): on the left the file name, its place in the Film Strip and the zoom, which opens the zoom presets. On the right the **Print** menu (Before / After and the peeks) and the **Light Table**. A tool, an overlay or the Roll Average shows its controls here while it is on. **Edit Toolbar…** (right-click the header) adds buttons: navigation, rotate, **Tools** (crop, pickers, masks, retouching), undo, **Roll Average**, **Export**, **Overlays** and more. On Windows and Linux, the **⋯** menu holds every action, **Preferences…** included; on a Mac, use the menu bar.
 *   **Controls** (right): the tabs **Library**, **Roll**, **Frame**, **Metadata**, **Export** and **Scan**. Only Roll and Frame change the picture. Drag the panel by its top edge to float it.
-*   **Frame Info** (`I`): the line above the canvas. It shows the file name, film and size on the left and the print recipe on the right. Messages show in a small box in its middle, or over the picture when they are long or Frame Info is off. A running job fills the bottom edge of that box, one segment per frame for a short batch; **Abort** stops it.
+*   **Frame Info** (`I`, off at first): adds the size and the print recipe to the header. **Full** adds film, camera and lens, the export size and the proof.
+*   **Messages** show in a small box in the header, or over the picture when they are long. A running job fills the bottom edge of that box, one segment per frame for a short batch; **Abort** stops it.
 
 **Shift+H** hides the panels, and **Reset Panel Layout** (Preferences → Interface, or `Ctrl+Shift+L`) restores them. With nothing open, the canvas offers **Load Scans…** and **Take the Tour**.
 
@@ -84,7 +85,7 @@ A new frame gets the roll's film type, and the crop, print stock and Lab setting
 *   **Flat Scan** (`M`, or the **Print** menu): shows the flat master and keeps it on the canvas while you edit. Controls that change only the print gray out. Hold `M` to show it only while the key is down.
 *   **Peeks**: hold `N` for the scan as loaded (the negative) and `P` for the camera's own JPEG. The **Print** menu has them too.
 *   **Roll Average** (`U`, or the **Print** menu): prints this frame on the average and changes nothing. The bar has **Luma**, **Color** and **Cast**; right-click one to turn them all on or off. The averages the frame has now show after **Applied**. On a frame in a scene, **Scene** and **Roll** choose which average. **Apply** saves them to the frame. The view stays open when you go to the next frame.
-*   **Roll Average** button (filmstrip icon on the toolbar): opens the **Roll Average** bar. It is lit while the frame uses an average. Right-click turns every average on or off at once, as one edit. An amber icon marks a frame far from the roll color.
+*   **Roll Average** button (add it with **Edit Toolbar…**): opens the **Roll Average** bar. It is lit while the frame uses an average. Right-click turns every average on or off at once, as one edit. An amber icon marks a frame far from the roll color.
 *   **Export Size** (**Print** menu): shows the frame as it exports, at the size the **Export** panel sets, at 100%. Use it to judge sharpening and grain. It updates a moment after each edit.
 *   **Grain Focuser** (`Shift+L`, **Overlays** menu): a magnifier at the pointer that shows the exported pixels at their true size, with a sharpness number.
 *   **Reference View** (`Shift+R`): pins this frame beside the canvas, to match other frames to it.
@@ -111,7 +112,7 @@ A change to any other control also keeps the center and closes the proof.
 
 ### The tour
 
-**Take the Tour** (⋯ → **Help**) walks through NegPy in short chapters. With nothing open, **Load Demo Negative** opens a sample. `Esc` ends the tour; the next one offers **Resume Where You Left Off**.
+**Take the Tour** (**Help**, in the menu bar or the ⋯ menu) walks through NegPy in short chapters. With nothing open, **Load Demo Negative** opens a sample. `Esc` ends the tour; the next one offers **Resume Where You Left Off**.
 
 ### macOS and Windows
 
@@ -176,19 +177,19 @@ On the Film Strip, **Save to Folder Roll** makes frames that all come from one f
 <!-- panel:frames -->
 ### Film Strip
 
-The **Film Strip** under the toolbar shows the open frames in one row. Drag the toolbar's top edge up for larger frames.
+The **Film Strip** under the canvas shows the open frames in one row. Drag its top line for larger frames.
 
-The toolbar's **Roll** row holds:
+The filter button (`Ctrl+F`) opens a row in the header. In the box, `Esc` clears the filter and closes the row; **×** keeps it. It holds:
 
 *   The roll's name and count of frames, keepers and rejects.
-*   The **filter box**: type part of a file name, or terms such as `film:portra iso:>=400` (below). The search button, or **Enter**, searches the whole library.
+*   The **filter box**: part of a file name, or terms such as `film:portra iso:>=400` (below). **Enter** searches the library.
 *   **Sort**: name, date, scene or frame number.
-*   **Sheet filter**: all frames, keepers only, hide rejected, or unmarked only. The button is highlighted while a filter hides frames.
+*   **Sheet filter**: all frames, keepers only, hide rejected, or unmarked only. Both filter buttons are highlighted while a filter hides frames.
 *   **Roll Settings** (the tag): gear and film details for this frame, the selection or the roll.
 *   **Apply**: copies chosen settings of this frame to the selection or the roll.
-*   **⋮**: **Add Files…**, **Add Folder…**, **Save to Folder Roll**, **Save as Virtual Roll…**, **Update Thumbnails**, **Hot Folder** (loads new files that a scanner saves in the newest frame's folder), **Unload…**, **Unload All…** (empties the Film Strip; the roll stays in the Library), **Reset Frames to Defaults…**, **Restore Removed Frames…** and **Film Strip Guide…**.
+*   **⋮**: **Add Files…**, **Add Folder…**, **Save to Folder Roll**, **Save as Virtual Roll…**, **Update Thumbnails**, **Hot Folder** (loads new scans from the newest frame's folder), **Unload…**, **Unload All…** (the roll stays in the Library), **Reset Frames to Defaults…**, **Restore Removed Frames…** and **Film Strip Guide…**.
 
-The grid button opens the **Light Table** (`Shift+G`): the whole roll in rows, for sorting. A click selects a frame, and a double-click or `Enter` opens it. The toolbar acts on the selected frames: **Keep**, **Reject**, rotate and flip, **Auto Crop** and **Export**, and ⋯ holds the rest of the right-click menu. Its **Frames per Row** slider, `+` and `-`, or `Ctrl` with the wheel change the frame size. `Esc` goes back, and so does a canvas tool or peek.
+The grid button opens the **Light Table** (`Shift+G`): the roll in rows, for sorting. A click selects a frame; a double-click or `Enter` opens it. The header acts on the selected frames: **Keep**, **Reject**, rotate and flip, **Auto Crop** and **Export**, and ⋯ holds the rest of the right-click menu. Its **Frames per Row** slider, `+` and `-`, or `Ctrl` with the wheel resizes them. `Esc`, a canvas tool or a peek goes back.
 
 #### Filtering
 
@@ -315,7 +316,7 @@ Auto Crop needs the scanner light or holder to be the brightest part of the scan
 
 Turn the picture and make it level.
 
-*   **Rotate** and **Flip**: turn the picture a quarter turn, or mirror it. The toolbar has the same buttons.
+*   **Rotate** and **Flip**: turn the picture a quarter turn, or mirror it. **Edit Toolbar…** adds the same buttons to the header.
 *   **Level**: draw a line along the horizon or a vertical edge, and the picture turns to make it level.
 *   **Square to Film** (also on the Geometry tab's bar): lines the picture up with the edges of the film. It ignores what is in the picture, so a photo taken at a tilt stays tilted.
 *   **Fine Rotation**: turns the picture by small amounts. Positive is clockwise. A crop you drew shrinks to stay inside the scan, also with Tilt and Swing. It grows back when you turn back, until you close NegPy.
@@ -838,7 +839,7 @@ Sheets are saved as `contact_sheet.jpg` (`contact_sheet_1of2.jpg` and on for a l
 
 The **Proof** tab shows on screen how the picture will look when printed on a given printer and paper. It changes the preview only, never the export. Paper cannot show colors as bright as a screen, so a correct proof looks duller.
 
-*   **Proof on Screen** (`Shift+P`): turns the proof on or off. While it is on, the frame info above the photo shows **Proof** and the profile.
+*   **Proof on Screen** (`Shift+P`): turns the proof on or off. While it is on, the full Frame Info above the photo shows **Proof** and the profile.
 *   **Preset**: a saved printer and paper setup.
 *   **Profile**: the printer or paper profile. It follows the export profile until you pick one. A gray profile makes the preview gray, so a color frame then shows an amber warning above the photo.
 *   **Intent**: **Relative Colorimetric** keeps printable colors exact and clips the rest. **Perceptual** compresses all colors, which suits very colorful pictures. **Saturation** is for charts and graphics.
@@ -963,7 +964,7 @@ Shows the whole strip, to place and pick the frames before the scan. Click a fra
 
 ## 14. Preferences
 
-**⋯** menu → **Preferences…** (`Ctrl+,`). Changes apply at once; a row says when it needs a restart.
+**⋯** menu → **Preferences…**, or the **NegPy** menu on a Mac (`Ctrl+,`). Changes apply at once; a row says when it needs a restart.
 
 ### Interface
 
@@ -1023,7 +1024,7 @@ The memory rows of Preferences can be set here too (`max_texture_size`, `preview
 
 ## 15. Updating NegPy
 
-NegPy checks for a new version at startup. A new release puts a green dot on **⋯** and adds **Update to vX.Y.Z…** to its **Help** menu. **Check for Updates…** checks by hand.
+NegPy checks for a new version at startup. A new release puts a green dot on **⋯** and adds **Update to vX.Y.Z…** to its **Help** menu. On a Mac, a green download button shows in the header. **Check for Updates…** checks by hand.
 
 **Install Update** downloads the new version, closes NegPy, installs it and opens it again. On Windows, approve the administrator prompt *before* NegPy closes. If the update fails, your install stays as it was. Your edits, presets and settings are not touched.
 

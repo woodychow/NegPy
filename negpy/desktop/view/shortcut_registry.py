@@ -303,8 +303,8 @@ REGISTRY: dict[str, ShortcutEntry] = {
     "toggle_canvas_outline": ShortcutEntry("", tr("Photo outline (a thin line around the photo on the canvas)"), tr("View")),
     "toggle_film_strip_scrollbar": ShortcutEntry("", tr("Show or hide the Film Strip's scroll bar"), tr("View")),
     "toggle_shortcut_hints": ShortcutEntry("", tr("Shortcut hints (show a control's keys after a mouse edit)"), tr("View")),
-    "toggle_film_strip": ShortcutEntry("Ctrl+[", tr("Collapse or expand the Film Strip"), tr("View")),
-    "toggle_toolbar_mode": ShortcutEntry("", tr("Switch the toolbar between the photo's tools and the roll's"), tr("View")),
+    "toggle_film_strip": ShortcutEntry("Ctrl+[", tr("Show or hide the Film Strip"), tr("View")),
+    "toggle_toolbar_mode": ShortcutEntry("", tr("Show or hide the roll's row: filter, sort and roll commands"), tr("View")),
     "toggle_right_panel": ShortcutEntry("Ctrl+]", tr("Toggle controls panel (re-docks when floating)"), tr("View")),
     "reset_panel_layout": ShortcutEntry("Ctrl+Shift+L", tr("Dock the controls panel and expand the Film Strip"), tr("View")),
     "toggle_side_panels": ShortcutEntry(

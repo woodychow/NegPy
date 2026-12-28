@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
 from conftest import FakeRepo
 from negpy.desktop.session import ToolMode
 from negpy.desktop.view.keyboard_shortcuts import ShortcutManager, _context_cancel
+from negpy.desktop.view.main_window import MainWindow
 from negpy.desktop.view.sidebar.library_tree import LibraryTree
 from negpy.desktop.view.widgets.saved_line_edit import SavedLineEdit
 
@@ -37,11 +38,14 @@ def window(qapp):
     layout.addWidget(overlay)
     layout.addWidget(light_table)
     win.light_table_active = lambda: False
+    win.toolbar = SimpleNamespace(roll_row_shown=lambda: False)
     win.file_browser = SimpleNamespace(search_input=QLineEdit(), light_table_view=light_table)
     win.right_panel = SimpleNamespace(library_tree=SimpleNamespace(filter_input=QLineEdit()))
     win.leave_search = MagicMock()
+    win.focus_frames = lambda: MainWindow.focus_frames(win)
     win.set_light_table = MagicMock()
-    win.canvas = SimpleNamespace(overlay=overlay)
+    win.canvas = SimpleNamespace(overlay=overlay, proof_view=QWidget(overlay))
+    win.canvas.proof_view.hide()
     state = MagicMock(active_tool=ToolMode.CROP_MANUAL)
     for view in (
         "negative_peek average_peek embedded_peek flatfield_peek flat_peek"
@@ -79,6 +83,24 @@ def _editable_combo() -> QComboBox:
     combo = QComboBox()
     combo.setEditable(True)
     return combo
+
+
+@pytest.mark.parametrize("on_table", [False, True])
+def test_escape_beside_the_filter_box_closes_its_row_before_a_tool_or_the_light_table(window, on_table):
+    shown = [True]
+    window.toolbar.roll_row_shown = lambda: shown[0]
+    window.close_roll_row = MagicMock(side_effect=lambda: shown.clear() or shown.append(False))
+    window.light_table_active = lambda: on_table
+
+    _context_cancel(window.controller, window)
+    window.close_roll_row.assert_called_once_with()
+    window.leave_search.assert_not_called()  # the filter stays
+    window.set_light_table.assert_not_called()
+    window.controller.revert_active_tool.assert_not_called()
+
+    _context_cancel(window.controller, window)
+    assert window.set_light_table.called is on_table
+    assert window.controller.revert_active_tool.called is not on_table
 
 
 @pytest.mark.parametrize("make", [QLineEdit, QTextEdit, QPlainTextEdit, _editable_combo])
@@ -163,6 +185,13 @@ def test_escape_in_the_light_table_hands_the_keys_to_the_grid(window):
     _press_escape(window)
     assert QApplication.focusWidget() is window.file_browser.light_table_view
     window.set_light_table.assert_not_called()
+
+
+def test_escape_over_a_proof_hands_the_keys_to_the_proof(window):
+    window.canvas.proof_view.show()
+    _type_in(window, window.file_browser.search_input, "zzz")
+    _press_escape(window)
+    assert window.focusWidget() is window.canvas.proof_view
 
 
 def test_escape_closes_an_open_list_of_suggestions_first(window):

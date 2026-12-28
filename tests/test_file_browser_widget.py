@@ -685,7 +685,7 @@ def test_a_scroll_bar_shows_a_handle_only_while_frames_run_off_the_view(browser,
     def colors() -> set[str]:
         image = bar.grab().toImage()
         # Clear of the arrows at the ends, which the app's own stylesheet takes away.
-        inset = 30
+        inset = 12
         return {image.pixelColor(x, image.height() // 2).name() for x in range(inset, image.width() - inset)}
 
     browser.resize(6000, 300)

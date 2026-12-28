@@ -11,13 +11,14 @@ from PyQt6.QtGui import QColor
 from PyQt6.QtTest import QTest
 
 from negpy.desktop.controller import AppController
-from negpy.desktop.session import AppState
+from negpy.desktop.session import AppState, DesktopSessionManager
 from negpy.desktop.view.canvas.film_view import film_view
 from negpy.desktop.view.canvas.navigator import CanvasNavigator, map_size, visible_part
 from negpy.desktop.view.canvas.overlay import CanvasOverlay, probe_lines
 from negpy.desktop.view.styles.theme import THEME
 from negpy.features.exposure.densitometer import DensitometerReading
 from negpy.features.geometry.models import GeometryConfig
+from negpy.infrastructure.storage.repository import StorageRepository
 
 
 def test_fit_margin_keeps_the_frame_clear_of_the_edges(qapp):
@@ -116,8 +117,16 @@ def test_frame_info_cycles_off_basic_full_and_is_saved():
     for _ in range(3):
         AppController.cycle_canvas_info(ctrl)
         seen.append(ctrl.state.canvas_info_level)
-    assert seen == [2, 0, 1]
-    assert ctrl.session.repo.data["canvas_info_level"] == 1
+    assert seen == [1, 2, 0]
+    assert ctrl.session.repo.data["canvas_info_level"] == 0
+
+
+def test_frame_info_is_off_until_a_choice_is_saved(qapp, tmp_path):
+    repo = StorageRepository(str(tmp_path / "edits.db"), str(tmp_path / "settings.db"))
+    repo.initialize()
+    assert DesktopSessionManager(repo).state.canvas_info_level == 0
+    repo.save_global_setting("canvas_info_level", 2)
+    assert DesktopSessionManager(repo).state.canvas_info_level == 2
 
 
 def test_navigator_press_beside_the_map_falls_through(qapp):

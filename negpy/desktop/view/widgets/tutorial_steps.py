@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from negpy.kernel.system.i18n import tr
 
+import sys
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -125,7 +126,8 @@ def build(window: "MainWindow") -> list[TutorialStep]:
             BASICS,
             tr("Find Anything"),
             tr("Every slider, card and action is one search away. Type what you want in your own words, and NegPy opens the control."),
-            lambda w: w.toolbar.btn_palette if w.toolbar.btn_palette.isVisible() else w.toolbar.btn_overflow,
+            # Beside a menu bar neither is there, and the step points at nothing.
+            lambda w: next((b for b in (w.toolbar.btn_palette, w.toolbar.btn_overflow) if b.isVisible()), None),
             task=tr("Press {value} and type a word such as “grade”.", value=_k("command_palette")),
             watch=_palette_open,
         ),
@@ -231,7 +233,7 @@ def build(window: "MainWindow") -> list[TutorialStep]:
                 "<b>Apply</b> keeps it. A film mark on the Film Strip shows the frames that use the average.",
                 value=_k("toggle_average_peek"),
             ),
-            lambda w: w.toolbar.btn_average,
+            lambda w: w.toolbar.btn_average if w.toolbar.btn_average.isVisible() else w.toolbar.source_choice,
         ),
         step(
             FRAMING,
@@ -519,6 +521,13 @@ def build(window: "MainWindow") -> list[TutorialStep]:
             SCANNING,
             tr("You Are Ready"),
             tr(
+                "{value} lists every shortcut and {value1} finds any control. Each card's ⓘ opens its guide. "
+                "Replay this tour from the Help menu.",
+                value=_k("show_shortcuts"),
+                value1=_k("command_palette"),
+            )
+            if sys.platform == "darwin"
+            else tr(
                 "{value} lists every shortcut and {value1} finds any control. Each card's ⓘ opens its guide. "
                 "Replay this tour from the ⋯ menu.",
                 value=_k("show_shortcuts"),

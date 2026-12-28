@@ -24,9 +24,9 @@ from negpy.desktop.session import RETOUCH_TOOLS, ToolMode
 from negpy.infrastructure.loaders.constants import SUPPORTED_RAW_EXTENSIONS
 from negpy.desktop.converters import ImageConverter
 from negpy.desktop.view.canvas.film_view import FilmView, film_to_texture, film_view, print_as, print_film_scale, print_view
-from negpy.desktop.view.canvas.hud import INFO_BASIC, INFO_FULL, frame_info
+from negpy.desktop.view.canvas.hud import INFO_BASIC, frame_info
 from negpy.desktop.view.canvas.reference_pane import ReferencePane
-from negpy.desktop.view.canvas.toolbar import ActionToolbar, frame_position
+from negpy.desktop.view.canvas.toolbar import ActionToolbar
 from negpy.desktop.view.canvas.widget import ImageCanvas
 from negpy.desktop.view.keyboard_shortcuts import RetouchDeleteKeyFilter, SpacePanKeyFilter, setup_keyboard_shortcuts
 from negpy.desktop.view.mac_menu_bar import install_mac_menus
@@ -38,7 +38,6 @@ from negpy.desktop.view.sidebar.files import FileBrowser, table_color
 from negpy.desktop.view.update_notice import UpdateNotice
 from negpy.desktop.view.styles.templates import choice_label, hint_label, ink_on, labeled_action
 from negpy.desktop.view.styles.theme import THEME
-from negpy.desktop.view.widgets.collapsible import fit_pane
 from negpy.desktop.view.widgets.command_palette import CommandPalette
 from negpy.desktop.view.widgets.loading_overlay import LoadingOverlay
 from negpy.desktop.view.widgets.pinnable_dock import PinnableDockWidget
@@ -154,10 +153,23 @@ class _EmptyStateOverlay(QWidget):
 
 # (canvas, Film Strip) heights until the splitter is first dragged; Qt scales them to the window.
 _STRIP_DEFAULT_SPLIT = (700, 300)
-_CANVAS_MIN_HEIGHT = 120
+_CANVAS_MIN_HEIGHT = 200
 _LOADING_MESSAGE = tr("Processing…")
 # The Film Strip section's key, so a strip folded before keeps its fold.
 _STRIP_EXPANDED_KEY = "section_expanded_frames"
+_STRIP_HEIGHT_KEY = "film_strip_height"
+# Until this key, the strip was saved with the toolbar below it, which was this tall.
+_OLD_STRIP_KEY, _OLD_TOOLBAR_HEIGHT = "film_strip_splitter_sizes", 53
+
+
+def _saved_strip_height(repo) -> int:
+    saved = repo.get_global_setting(_STRIP_HEIGHT_KEY)
+    if isinstance(saved, (int, float)):
+        return int(saved)
+    old = repo.get_global_setting(_OLD_STRIP_KEY)
+    whole = int(old[1]) if isinstance(old, list) and len(old) == 2 else _STRIP_DEFAULT_SPLIT[1]
+    return max(0, whole - _OLD_TOOLBAR_HEIGHT)
+
 
 # Saved once the panel's width counts the tab row's insets. Without them the row needed up to _TAB_ROW_GROWTH less.
 _PANEL_FITS_TABS_KEY = "controls_panel_fits_tabs"
@@ -271,6 +283,8 @@ class MainWindow(QMainWindow):
                 handle.screenChanged.connect(lambda _screen: self._refresh_monitor_profile())
             # force=True so a persisted override is resolved even when detection is None.
             self._refresh_monitor_profile(force=True)
+            # Qt would give the first focus to the header's first button, and outline it.
+            self.canvas.overlay.setFocus()
 
         if not getattr(self, "_session_restore_checked", False):
             self._session_restore_checked = True
@@ -383,38 +397,27 @@ class MainWindow(QMainWindow):
         self.reference_pane = ReferencePane(self.canvas.background_color)
         self.reference_pane.closed.connect(self.close_reference)
         self.reference_pane.hide()
-        # The strip spans both pages, so a job started on the Light Table reports there too.
-        self.central_column = QWidget()
-        column = QVBoxLayout(self.central_column)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(0)
-        column.addWidget(self.canvas.hud)
-        column.addWidget(self.central_stack, 1)
+        # The header spans both pages, so a job started on the Light Table reports there too.
+        self.toolbar.set_hud(self.canvas.hud)
         self.canvas.hud.set_pages(self.central_stack)
         self.central_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.central_splitter.setHandleWidth(1)
         self.central_splitter.addWidget(self.reference_pane)
-        self.central_splitter.addWidget(self.central_column)
+        self.central_splitter.addWidget(self.central_stack)
         self.central_splitter.setCollapsible(1, False)
-        # The toolbar under the canvas, the Film Strip at the window's bottom: the splitter sets the
-        # strip's height, the toolbar's chevron collapses it.
+        # The header, the canvas, then the Film Strip, whose height the splitter sets.
         self.file_browser = FileBrowser(self.controller)
         self.toolbar.set_roll_row(self.file_browser.roll_row)
-        self.strip_pane = QWidget()
-        pane_layout = QVBoxLayout(self.strip_pane)
-        pane_layout.setContentsMargins(0, 0, 0, 0)
-        pane_layout.setSpacing(0)
-        pane_layout.addWidget(self.toolbar)
-        pane_layout.addWidget(self.file_browser, 1)
         self.strip_splitter = StripSplitter()
-        self._strip_handle_width = self.strip_splitter.handleWidth()
         self._sync_canvas_ground()
         self.strip_splitter.addWidget(self.central_splitter)
-        self.strip_splitter.addWidget(self.strip_pane)
+        self.strip_splitter.addWidget(self.file_browser)
         self.strip_splitter.setCollapsible(0, False)
+        self.central_splitter.setMinimumHeight(_CANVAS_MIN_HEIGHT)
         self.strip_splitter.setCollapsible(1, False)
         self.strip_splitter.setStretchFactor(0, 1)
         self.strip_splitter.setStretchFactor(1, 0)
+        self.central_layout.addWidget(self.toolbar)
         self.central_layout.addWidget(self.strip_splitter, stretch=1)
         self._strip_open_before_light_table = True
 
@@ -460,16 +463,10 @@ class MainWindow(QMainWindow):
         self.drawer.installEventFilter(self)
         # The visibility keys are what the toggles write, so they win over the dock snapshot.
         self.drawer.setVisible(repo.get_global_setting("panel_right_visible", True))
-        saved_strip = repo.get_global_setting("film_strip_splitter_sizes")
-        if isinstance(saved_strip, list) and len(saved_strip) == 2:
-            self.strip_splitter.setSizes([int(s) for s in saved_strip])
-        else:
-            self.strip_splitter.setSizes(list(_STRIP_DEFAULT_SPLIT))
-        self._strip_open_height = self.strip_splitter.sizes()[1]
+        self._strip_open_height = _saved_strip_height(repo)
+        self.strip_splitter.setSizes([_STRIP_DEFAULT_SPLIT[0], self._strip_open_height])
         self.strip_splitter.splitterMoved.connect(self._on_strip_splitter_moved)
-        expanded = bool(repo.get_global_setting(_STRIP_EXPANDED_KEY, True))
-        self.file_browser.setVisible(expanded)
-        self._apply_strip_constraints(expanded)
+        self.file_browser.setVisible(bool(repo.get_global_setting(_STRIP_EXPANDED_KEY, True)))
 
     TOOL_LABELS: dict[ToolMode, str] = {
         ToolMode.WB_PICK: tr("WB Picker"),
@@ -553,13 +550,6 @@ class MainWindow(QMainWindow):
         self.drawer.setVisible(True)
         self.controller.session.repo.save_global_setting("panel_right_visible", True)
 
-    def _apply_strip_constraints(self, expanded: bool) -> None:
-        """A collapsed Film Strip is exactly its toolbar tall, so no drag can open an empty pane;
-        expanding gives back the height it had open."""
-        # Collapsed, the canvas sits on the toolbar with no handle between.
-        self.strip_splitter.setHandleWidth(self._strip_handle_width if expanded else 0)
-        fit_pane(self.strip_splitter, 1, expanded, self._strip_open_height, self.toolbar.sizeHint().height(), _CANVAS_MIN_HEIGHT)
-
     def _sync_canvas_ground(self) -> None:
         """All that surrounds the photo takes the canvas background, so it is one surface."""
         color = table_color(self.state.canvas_bg_index)
@@ -571,19 +561,20 @@ class MainWindow(QMainWindow):
         if not self.film_strip_expanded():
             return
         self._strip_open_height = self.strip_splitter.sizes()[1]
-        self.controller.session.repo.save_global_setting("film_strip_splitter_sizes", self.strip_splitter.sizes())
+        self.controller.session.repo.save_global_setting(_STRIP_HEIGHT_KEY, self._strip_open_height)
 
     def film_strip_expanded(self) -> bool:
         return not self.file_browser.isHidden()
 
     def set_film_strip_expanded(self, expanded: bool, persist: bool = True) -> None:
         self._strip_opened_for_search = False
-        if not expanded and self.film_strip_expanded():
-            self._strip_open_height = self.strip_pane.height()
-        self.file_browser.setVisible(expanded)
+        self._set_shown(self.file_browser, expanded)
         if persist:
             self.controller.session.repo.save_global_setting(_STRIP_EXPANDED_KEY, expanded)
-        self._apply_strip_constraints(expanded)
+        room = sum(self.strip_splitter.sizes()) - _CANVAS_MIN_HEIGHT
+        if expanded and room > 0:
+            height = min(self._strip_open_height, room)
+            self.strip_splitter.setSizes([room + _CANVAS_MIN_HEIGHT - height, height])
 
     def toggle_film_strip(self) -> None:
         self.set_film_strip_expanded(not self.film_strip_expanded())
@@ -598,26 +589,56 @@ class MainWindow(QMainWindow):
             on_frames = focus_widget is not None and any(area.isAncestorOf(focus_widget) for area in frames)
             if not on_frames and right_panel.library_tree.focus_filter_bar():
                 return
-        # The filter sits on the toolbar's Roll row and filters the strip, which opens for it.
-        self.toolbar.set_mode("roll", for_search=True)
-        if not self.film_strip_expanded():
-            # The Light Table hides the strip only while it is up, so nothing is saved then.
-            self.set_film_strip_expanded(True, persist=not self.light_table_active())
+        self.open_roll_row()
+
+    def open_roll_row(self) -> None:
+        """The filter of the Light Table, or of the strip, which opens for it."""
+        self.toolbar.set_mode("roll")
+        if not self.film_strip_expanded() and not self.light_table_active():
+            self.set_film_strip_expanded(True)
             self._strip_opened_for_search = True
         self.file_browser.focus_search()
+
+    def close_roll_row(self) -> None:
+        """Keeps the filter, and the strip it filters."""
+        self.toolbar.set_mode("photo")
+        self._strip_opened_for_search = False
+        self.focus_frames()
+
+    def focus_frames(self) -> None:
+        """Enter keeps a crop or a proof, and opens a Light Table frame, only where the focus is."""
+        if self.light_table_active():
+            self.file_browser.light_table_view.setFocus()
+        elif not self.canvas.proof_view.isHidden():
+            self.canvas.proof_view.setFocus()
+        else:
+            self.canvas.overlay.setFocus()
+
+    def _set_shown(self, part: QWidget, shown: bool) -> None:
+        """Hides *part* without passing its focus to the next button, which would be the header's first."""
+        focused = self.focusWidget()
+        part.setVisible(shown)
+        if not shown and focused is not None and part.isAncestorOf(focused):
+            self.focus_frames()
+
+    def toggle_roll_row(self) -> None:
+        """The filter button: open the Roll row at its filter box, or close it and keep the filter."""
+        if self.toolbar.roll_row_shown():
+            self.close_roll_row()
+        else:
+            self.open_roll_row()
 
     def _keep_search_open(self, found: int) -> None:
         """A library search put its results in the strip, so ending the search must not hide them."""
         if found:
             self._strip_opened_for_search = False
-            self.toolbar.keep_search_mode()
 
     def leave_search(self) -> None:
-        """Show every frame again, and put back the toolbar row and the strip that focus_search changed."""
+        """Show every frame again, close the Roll row, and fold the strip if focus_search opened it."""
         self.file_browser.clear_search()
-        self.toolbar.leave_search_mode()
+        self.toolbar.set_mode("photo")
         if self._strip_opened_for_search:
-            self.set_film_strip_expanded(False, persist=not self.light_table_active())
+            self.set_film_strip_expanded(False)
 
     def reveal_strip_widget(self, target: QWidget) -> None:
         """Bring a toolbar or Film Strip control into view, for the tour."""
@@ -630,14 +651,14 @@ class MainWindow(QMainWindow):
             self.dock_controls_panel()
             return
         visible = not self.drawer.isVisible()
-        self.drawer.setVisible(visible)
+        self._set_shown(self.drawer, visible)
         self.controller.session.repo.save_global_setting("panel_right_visible", visible)
 
     def toggle_side_panels(self) -> None:
         """Hide the controls panel and collapse the Film Strip together, or bring both back."""
         show = not (self.film_strip_expanded() or self.drawer.isVisible())
         if not self.drawer.isFloating():
-            self.drawer.setVisible(show)
+            self._set_shown(self.drawer, show)
             self.controller.session.repo.save_global_setting("panel_right_visible", show)
         self.set_film_strip_expanded(show)
 
@@ -686,8 +707,8 @@ class MainWindow(QMainWindow):
             self.set_light_table(False)
 
     def set_light_table(self, on: bool) -> None:
-        """The grid takes the place of the canvas and the Film Strip, over the toolbar; the controls panel
-        stays as it is. Esc, Shift+G, the toolbar's grid button or opening a frame leaves it."""
+        """The grid takes the place of the canvas and the Film Strip, below the header; the controls panel
+        stays as it is. Esc, Shift+G, the header's grid button or opening a frame leaves it."""
         if on and self.controller.session.asset_model.rowCount() == 0:
             on = False
             self.controller.set_status(tr("No frames match the filter") if self.state.uploaded_files else tr("No frames loaded"), 3000)
@@ -775,6 +796,10 @@ class MainWindow(QMainWindow):
         self.controller.library_cleared.connect(library.reload)
         self.controller.library_cleared.connect(self.controller.invalidate_library_walk)
         self.controller.library_search_finished.connect(self._keep_search_open)
+        self.toolbar.filter_toggled.connect(self.toggle_roll_row)
+        browser.filter_toggled.connect(self.toggle_roll_row)
+        browser.filtering_changed.connect(self.toolbar.set_filtering)
+        self.toolbar.roll_row_changed.connect(browser.set_filter_row_open)
         # Found scenes are reviewed on the Light Table, where Scene sort shows each as one block.
         self.controller.scenes_detected.connect(lambda: self.set_light_table(True))
         self.update_notice.update_found.connect(self.toolbar.set_update_available)
@@ -782,8 +807,6 @@ class MainWindow(QMainWindow):
 
         # visibilityChanged only mirrors the button, and it also fires on close and minimize, so
         # persist in the toggle methods instead and the saved state survives exit.
-        self.toolbar.btn_toggle_strip.clicked.connect(self.toggle_film_strip)
-        self.toolbar.btn_toggle_right.clicked.connect(self.toggle_controls_dock)
         self.controller.image_updated.connect(self._on_image_updated)
         self.controller.display_transform_changed.connect(self._on_display_transform_changed)
         self.controller.rotation_live.connect(self._on_rotation_live)
@@ -1180,13 +1203,15 @@ class MainWindow(QMainWindow):
         return geometry.fine_rotation, ((0.5 - x1) / (x2 - x1), (0.5 - y1) / (y2 - y1))
 
     def _refresh_image_info(self) -> None:
-        """Updates the frame info in the canvas strip."""
+        """The open frame's name and info in the header."""
         st = self.state
         if not st.current_file_path:
             self.canvas.hud.set_zoom_note("")
             self.canvas.hud.set_advisory("")
             self.canvas.hud.update_info("", "")
+            self.toolbar.set_frame("")
             return
+        self.toolbar.set_frame(os.path.basename(st.current_file_path))
         self.canvas.hud.set_advisory(self._canvas_advisory())
         h, w = st.original_res
         proof = ""
@@ -1196,13 +1221,10 @@ class MainWindow(QMainWindow):
             *frame_info(
                 st.canvas_info_level,
                 st.config,
-                os.path.basename(st.current_file_path),
                 f"{w} × {h} px",
                 self.canvas.overlay.recipe(brief=st.canvas_info_level == INFO_BASIC, with_frame=False),
-                frame_position(self.controller.session.asset_model, st.selected_file_idx),
                 proof,
             ),
-            name=os.path.basename(st.current_file_path),
         )
         self._on_zoom_info_changed(self.canvas.zoom_level)
 
@@ -1214,7 +1236,7 @@ class MainWindow(QMainWindow):
         return tr("Gray preview from the {value} profile. Choose another profile or turn off Proof on Screen.", value=choice_label(gray))
 
     def _on_zoom_info_changed(self, zoom: float) -> None:
-        """The zoom readout: under the navigator while it is up, else at the strip's right end."""
+        """What the zoom shows: under the navigator while it is up, else in the header."""
         if not self.state.current_file_path:
             return
         note = self.canvas.zoom_note()
@@ -1223,8 +1245,7 @@ class MainWindow(QMainWindow):
             self.canvas.navigator.set_caption(" · ".join(s for s in (percent, note) if s))
             self.canvas.hud.set_zoom_note("")
             return
-        full = self.state.canvas_info_level == INFO_FULL
-        self.canvas.hud.set_zoom_note(" · ".join(s for s in (percent if full else "", note) if s))
+        self.canvas.hud.set_zoom_note(note)
 
     def _on_export_finished(self, elapsed: float, errors: list, folder: str = "") -> None:
         self.canvas.hud.hide_progress()

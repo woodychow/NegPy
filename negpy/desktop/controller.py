@@ -6603,7 +6603,7 @@ class AppController(QObject):
         self._background_baseline_timer.start()
 
     def _shares_progress_bar(self) -> bool:
-        """The canvas bar belongs to a batch or a thumbnail refresh first; the background run only borrows it."""
+        """The message box belongs to a batch or a thumbnail refresh first; the background run only borrows it."""
         return self._active_batch is None and not self._thumbnail_render_running
 
     def _on_background_baseline_progress(self, done: int, total: int, *_args) -> None:

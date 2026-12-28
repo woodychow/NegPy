@@ -27,10 +27,11 @@ Per la matematica dietro ogni passaggio, leggi [PIPELINE.md](PIPELINE.md).
 ### Disposizione dello schermo
 
 *   **Area di lavoro** (al centro): l'immagine. Scorri o pizzica per lo zoom, trascina per spostarti e fai doppio clic per passare da adatta a 100%. Il clic destro offre opzioni di visualizzazione, copia e incolla delle impostazioni, reimpostazioni e **Chiudi**.
-*   **Striscia pellicola** (in basso): i fotogrammi aperti in una riga. Trascina il bordo superiore della barra degli strumenti per ridimensionarla; `Ctrl+[` la ripiega.
-*   **Barra degli strumenti** (sotto l'area di lavoro): **Foto** contiene navigazione, zoom, rotazione, **Strumenti** (ritaglio, prelievi, maschere, ritocco), annulla, il menu **Stampa** (Prima / Dopo e le sbirciate), **Media del rullino**, **Esporta** e **Sovrapposizioni**. **Esporta** fa ciò che fa il pulsante del pannello Esporta, e la sua freccia sceglie i fotogrammi. **Rullino** contiene importazione, filtro, ordinamento e azioni del rullino della Striscia pellicola. Il menu **⋯** contiene tutte le azioni, comprese le **Preferenze…**.
+*   **Striscia pellicola** (sotto l'area di lavoro): i fotogrammi aperti in una riga. Trascina la linea sopra di essa per ridimensionarla; `Ctrl+[` la nasconde.
+*   **Intestazione** (sopra l'area di lavoro): a sinistra il nome del file, la sua posizione nella Striscia pellicola e lo zoom, che apre gli ingrandimenti predefiniti. A destra il menu **Stampa** (Prima / Dopo e le sbirciate) e il **Tavolo luminoso**. Uno strumento, una sovrapposizione o la Media del rullino mostra qui i suoi controlli mentre è attivo. **Modifica barra degli strumenti…** (clic destro sull'intestazione) aggiunge pulsanti: navigazione, rotazione, **Strumenti** (ritaglio, prelievi, maschere, ritocco), annulla, **Media del rullino**, **Esporta**, **Sovrapposizioni** e altri. Su Windows e Linux, il menu **⋯** contiene tutte le azioni, comprese le **Preferenze…**; su Mac, usa la barra dei menu.
 *   **Controlli** (a destra): le schede **Libreria**, **Rullino**, **Fotogramma**, **Metadati**, **Esporta** e **Scansione**. Solo Rullino e Fotogramma cambiano l'immagine. Trascina il pannello dal bordo superiore per renderlo mobile.
-*   **Info fotogramma** (`I`): la riga sopra l'area di lavoro. Mostra a sinistra nome file, pellicola e dimensioni e a destra la ricetta di stampa. I messaggi appaiono in un piccolo riquadro al centro, o sopra l'immagine quando sono lunghi o Info fotogramma è disattivato. Un'operazione in corso riempie il bordo inferiore del riquadro, un segmento per fotogramma per un lotto breve; **Interrompi** la ferma.
+*   **Info fotogramma** (`I`, inizialmente disattivato): aggiunge all'intestazione le dimensioni e la ricetta di stampa. **Completo** aggiunge pellicola, fotocamera e obiettivo, le dimensioni di esportazione e la prova.
+*   I **messaggi** appaiono in un piccolo riquadro nell'intestazione, o sopra l'immagine quando sono lunghi. Un'operazione in corso riempie il bordo inferiore del riquadro, un segmento per fotogramma per un lotto breve; **Interrompi** la ferma.
 
 **Maiusc+H** nasconde i pannelli, e **Reimposta la disposizione dei pannelli** (Preferenze → Interfaccia, oppure `Ctrl+Maiusc+L`) li ripristina. Quando non è aperto nulla, l'area di lavoro offre **Carica scansioni…** e **Fai la visita guidata**.
 
@@ -84,7 +85,7 @@ Un nuovo fotogramma riceve il tipo di pellicola del rullino, e il ritaglio, il s
 *   **Prima / Dopo** (`\`, oppure il menu **Stampa**): divide l'area di lavoro tra la conversione predefinita e la tua modifica. Tieni premuto `\` per vedere solo quella predefinita. Per confrontare con una versione precedente, fai clic destro su di essa in **Cronologia**.
 *   **Sbirciate**: tieni premuto `N` per la scansione così come è stata caricata (il negativo), `M` per il master piatto e `P` per il JPEG della fotocamera. Si trovano anche nel menu **Stampa**.
 *   **Media del rullino** (`U`, oppure il menu **Stampa**): stampa questo fotogramma sulla media e non cambia nulla. La barra ha **Luma**, **Colore** e **Dominante**; fai clic destro su una per attivarle o disattivarle tutte. Le medie che il fotogramma usa ora compaiono dopo **Applicato**. Su un fotogramma in una scena, **Scena** e **Rullino** scelgono quale media. **Applica** le salva nel fotogramma. La vista resta aperta quando passi al fotogramma successivo.
-*   Pulsante **Media del rullino** (icona a pellicola sulla barra degli strumenti): apre la barra **Media del rullino**. È acceso mentre il fotogramma usa una media. Il clic destro attiva o disattiva tutte le medie in una volta, come un'unica modifica. Un'icona ambra segnala un fotogramma lontano dal colore del rullino.
+*   Pulsante **Media del rullino** (aggiungilo con **Modifica barra degli strumenti…**): apre la barra **Media del rullino**. È acceso mentre il fotogramma usa una media. Il clic destro attiva o disattiva tutte le medie in una volta, come un'unica modifica. Un'icona ambra segnala un fotogramma lontano dal colore del rullino.
 *   **Dimensioni di esportazione** (menu **Stampa**): mostra il fotogramma come viene esportato, alle dimensioni impostate dal pannello **Esporta**, al 100%. Usalo per valutare nitidezza e grana. Si aggiorna un attimo dopo ogni modifica.
 *   **Focometro** (`Maiusc+L`, menu **Sovrapposizioni**): una lente sotto il puntatore che mostra i pixel esportati alla loro dimensione reale, con un valore di nitidezza.
 *   **Vista di riferimento** (`Maiusc+R`): fissa questo fotogramma accanto all'area di lavoro, per adeguarvi gli altri fotogrammi.
@@ -111,7 +112,7 @@ Anche una modifica a qualsiasi altro controllo tiene il centro e chiude la prova
 
 ### La visita guidata
 
-**Fai la visita guidata** (⋯ → **Aiuto**) percorre NegPy in brevi capitoli. Quando non è aperto nulla, **Carica negativo dimostrativo** apre un esempio. `Esc` termina la visita; la successiva offre **Riprendi da dove avevi lasciato**.
+**Fai la visita guidata** (**Aiuto**, nella barra dei menu o nel menu ⋯) percorre NegPy in brevi capitoli. Quando non è aperto nulla, **Carica negativo dimostrativo** apre un esempio. `Esc` termina la visita; la successiva offre **Riprendi da dove avevi lasciato**.
 
 ### macOS e Windows
 
@@ -173,22 +174,22 @@ Un rullino-cartella contiene solo i file della propria cartella. Un file che agg
 
 Per salvare come rullino i fotogrammi della Striscia pellicola, usa la Striscia pellicola. **Salva nel rullino-cartella** rende i fotogrammi che provengono tutti da una cartella il rullino di quella cartella; gli altri suoi file risultano rimossi. **Salva come rullino virtuale…** conserva esattamente questi fotogrammi, da qualsiasi cartella. Salva nel rullino-cartella trasforma anche un rullino virtuale di una sola cartella nel rullino di quella cartella. Il nuovo rullino parte con le impostazioni, i blocchi dei riquadri e le modifiche fatte solo nel rullino aperto. Un fotogramma ha un'unica modifica in ogni rullino che lo contiene; clic destro → **Modifica in modo indipendente in questo rullino** gli dà una modifica propria in un rullino.
 
-<!-- panel:frames src:8ed50a30 -->
+<!-- panel:frames src:eed75109 -->
 ### Striscia pellicola
 
-La **Striscia pellicola** sotto la barra degli strumenti mostra i fotogrammi aperti in una riga. Trascina verso l'alto il bordo superiore della barra per ingrandire i fotogrammi.
+La **Striscia pellicola** sotto l'area di lavoro mostra i fotogrammi aperti in una riga. Trascina la linea sopra di essa per ingrandire i fotogrammi.
 
-La riga **Rullino** della barra degli strumenti contiene:
+Il pulsante del filtro alla sua estremità destra (`Ctrl+F`) apre una riga nell'intestazione. Nella casella, `Esc` cancella il filtro e chiude la riga; **×** mantiene il filtro. La riga contiene:
 
 *   Il nome del rullino e il numero di fotogrammi, di quelli da tenere e di quelli scartati.
 *   La **casella del filtro**: digita parte di un nome file, oppure termini come `film:portra iso:>=400` (vedi sotto). Il pulsante di ricerca, o **Invio**, cerca nell'intera libreria.
 *   **Ordina**: nome, data, scena o numero di fotogramma.
-*   **Filtro foglio**: tutti i fotogrammi, solo da tenere, nascondi scartati, oppure solo non contrassegnati. Il pulsante è evidenziato mentre un filtro nasconde dei fotogrammi.
+*   **Filtro foglio**: tutti i fotogrammi, solo da tenere, nascondi scartati, oppure solo non contrassegnati. Questo pulsante e quello del filtro sono evidenziati mentre un filtro nasconde dei fotogrammi.
 *   **Impostazioni del rullino** (l'etichetta): attrezzatura e dettagli della pellicola per questo fotogramma, per la selezione o per il rullino.
 *   **Applica**: copia le impostazioni scelte di questo fotogramma sulla selezione o sul rullino.
 *   **⋮**: **Aggiungi file…**, **Aggiungi cartella…**, **Salva nel rullino-cartella**, **Salva come rullino virtuale…**, **Aggiorna miniature**, **Cartella monitorata** (carica i nuovi file che uno scanner salva nella cartella del fotogramma più recente), **Chiudi…**, **Chiudi tutti…** (svuota la Striscia pellicola; il rullino resta nella Libreria), **Reimposta i fotogrammi ai valori predefiniti…**, **Ripristina fotogrammi rimossi…** e **Guida alla Striscia pellicola…**.
 
-Il pulsante a griglia apre il **Tavolo luminoso** (`Maiusc+G`): l'intero rullino in righe, per lo smistamento. Un clic seleziona un fotogramma, un doppio clic o `Invio` lo apre. La barra degli strumenti agisce sui fotogrammi selezionati: **Tieni**, **Scarta**, ruota e rifletti, **Ritaglio automatico** ed **Esporta**, mentre ⋯ contiene il resto del menu del clic destro. Il cursore **Fotogrammi per riga**, `+` e `-`, oppure `Ctrl` con la rotellina cambiano la dimensione dei fotogrammi. `Esc` torna indietro, e così uno strumento dell'area di lavoro o una sbirciata.
+Il pulsante a griglia apre il **Tavolo luminoso** (`Maiusc+G`): l'intero rullino in righe, per lo smistamento. Un clic seleziona un fotogramma, un doppio clic o `Invio` lo apre. L'intestazione agisce sui fotogrammi selezionati: **Tieni**, **Scarta**, ruota e rifletti, **Ritaglio automatico** ed **Esporta**, mentre ⋯ contiene il resto del menu del clic destro. Il cursore **Fotogrammi per riga**, `+` e `-`, oppure `Ctrl` con la rotellina cambiano la dimensione dei fotogrammi. `Esc` torna indietro, e così uno strumento dell'area di lavoro o una sbirciata.
 
 #### Filtrare
 
@@ -310,12 +311,12 @@ Scegli la parte dell'immagine da conservare, a mano o con il Ritaglio automatico
 
 Il Ritaglio automatico richiede che la luce dello scanner o il supporto sia la parte più luminosa della scansione. Lascia stare un fotogramma quando l'immagine è luminosa quanto la luce, o quando il fotogramma successivo occupa gran parte di un lato. Ritaglia a mano un fotogramma del genere, oppure usa **Bordo della pellicola** e rifila verso l'interno.
 
-<!-- panel:geometry src:4e776c3d -->
+<!-- panel:geometry src:890a172f -->
 ### 4.2 Raddrizza
 
 Ruota l'immagine e mettila in bolla.
 
-*   **Ruota** e **Rifletti**: ruotano l'immagine di un quarto di giro o la specchiano. La barra degli strumenti ha gli stessi pulsanti.
+*   **Ruota** e **Rifletti**: ruotano l'immagine di un quarto di giro o la specchiano. **Modifica barra degli strumenti…** aggiunge gli stessi pulsanti all'intestazione.
 *   **Livella**: traccia una linea lungo l'orizzonte o un bordo verticale, e l'immagine ruota per metterla in bolla.
 *   **Allinea alla pellicola** (anche sulla barra della scheda Geometria): allinea l'immagine ai bordi della pellicola. Ignora il contenuto dell'immagine, quindi una foto scattata inclinata resta inclinata.
 *   **Rotazione fine**: ruota l'immagine di piccole quantità. Positivo è in senso orario. Un ritaglio che hai disegnato si riduce per restare dentro la scansione, anche con Basculaggio e Brandeggio. Si allarga di nuovo quando ruoti indietro, finché non chiudi NegPy.
@@ -833,12 +834,12 @@ Nel menu della freccia del pulsante **Esporta**. Un provino a contatto mostra l'
 
 I fogli vengono salvati come `contact_sheet.jpg` (`contact_sheet_1of2.jpg` e così via per un rullino lungo).
 
-<!-- panel:soft_proof src:30d8d5c3 -->
+<!-- panel:soft_proof src:cb4464dc -->
 ### Prova a video
 
 La scheda **Prova** mostra sullo schermo come apparirà l'immagine stampata su una data stampante e carta. Cambia solo l'anteprima, mai l'esportazione. La carta non può mostrare colori luminosi come quelli di uno schermo, quindi una prova corretta appare più spenta.
 
-*   **Prova a video** (`Maiusc+P`): attiva o disattiva la prova. Mentre è attiva, le info del fotogramma sopra la foto mostrano **Prova** e il profilo.
+*   **Prova a video** (`Maiusc+P`): attiva o disattiva la prova. Mentre è attiva, le info complete del fotogramma sopra la foto mostrano **Prova** e il profilo.
 *   **Preimpostazione**: una configurazione salvata di stampante e carta.
 *   **Profilo**: il profilo della stampante o della carta. Segue il profilo di esportazione finché non ne scegli uno. Un profilo in scala di grigi rende grigia l'anteprima, quindi un fotogramma a colori mostra un avviso ambra sopra la foto.
 *   **Intento**: **Colorimetrico relativo** mantiene esatti i colori stampabili e tosa gli altri. **Percettivo** comprime tutti i colori, il che si adatta alle immagini molto colorate. **Saturazione** è per grafici e illustrazioni.
@@ -963,7 +964,7 @@ Mostra l'intera striscia, per posizionare e scegliere i fotogrammi prima della s
 
 ## 14. Preferenze
 
-Menu **⋯** → **Preferenze…** (`Ctrl+,`). Le modifiche si applicano subito; una riga indica quando serve un riavvio.
+Menu **⋯** → **Preferenze…**, oppure il menu **NegPy** su Mac (`Ctrl+,`). Le modifiche si applicano subito; una riga indica quando serve un riavvio.
 
 ### Interfaccia
 
@@ -1022,7 +1023,7 @@ Anche le righe sulla memoria delle Preferenze si possono impostare qui (`max_tex
 
 ## 15. Aggiornare NegPy
 
-NegPy controlla all'avvio se c'è una nuova versione. Una nuova versione mette un punto verde su **⋯** e aggiunge **Aggiorna alla vX.Y.Z…** al suo menu **Aiuto**. **Controlla aggiornamenti…** controlla manualmente.
+NegPy controlla all'avvio se c'è una nuova versione. Una nuova versione mette un punto verde su **⋯** e aggiunge **Aggiorna alla vX.Y.Z…** al suo menu **Aiuto**. Su Mac, nell'intestazione compare un pulsante verde di download. **Controlla aggiornamenti…** controlla manualmente.
 
 **Installa aggiornamento** scarica la nuova versione, chiude NegPy, la installa e lo riapre. Su Windows, approva la richiesta di amministratore *prima* che NegPy si chiuda. Se l'aggiornamento non riesce, la tua installazione resta com'era. Le tue modifiche, preimpostazioni e impostazioni non vengono toccate.
 

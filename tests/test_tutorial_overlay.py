@@ -61,6 +61,12 @@ def test_tour_keys_come_from_the_registry() -> None:
     assert "show_tour" in shortcut_registry.REGISTRY
 
 
+def test_the_last_step_names_the_menu_that_holds_the_tour(monkeypatch) -> None:
+    for platform, menu in (("darwin", "Help"), ("linux", "⋯")):
+        monkeypatch.setattr("sys.platform", platform)
+        assert f"from the {menu} menu" in build(MagicMock())[-1].body
+
+
 def test_next_button_walks_to_the_end() -> None:
     overlay, finished = _started(_host(), [TutorialStep("A", "One", "x", lambda _: None), TutorialStep("A", "Two", "y", lambda _: None)])
     _click(overlay._next_btn)

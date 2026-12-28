@@ -10,7 +10,8 @@ from PyQt6.QtGui import QColor, QResizeEvent
 from PyQt6.QtWidgets import QWidget
 
 from tests.conftest import kept_window
-from negpy.desktop.view.canvas.hud import CanvasHud
+from negpy.desktop.view.canvas.hud import CanvasHud, MessagePill
+from negpy.desktop.view.styles.templates import TOP_ROW_HEIGHT
 from negpy.desktop.view.styles.theme import THEME
 
 
@@ -18,7 +19,7 @@ def _hud(width=1200):
     """The parent is kept on the strip: a parentless strip that shows itself is a top-level window."""
     parent = kept_window(QWidget())
     hud = CanvasHud(parent)
-    hud.resize(width, hud.minimumHeight())
+    hud.resize(width, TOP_ROW_HEIGHT)
     return hud
 
 
@@ -76,19 +77,6 @@ def test_a_collection_of_the_hud_ends_no_process(script):
         env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
     )
     assert run.returncode == 0, run.stderr
-
-
-def test_the_strip_shows_for_frame_info_alone(qapp):
-    hud = _hud()
-    assert hud.isHidden()
-    hud.showMessage("Settings copied")
-    hud.set_progress(1, 4)
-    hud.offer_undo("Reset Frames")
-    assert hud.isHidden(), "a message or a job leaves the canvas its height"
-    hud.update_info("roll.nef", "C-41")
-    assert not hud.isHidden()
-    hud.update_info("", "")
-    assert hud.isHidden()
 
 
 def test_update_info_fills_both_sides(qapp):
@@ -153,27 +141,25 @@ def test_set_progress_show_hide(qapp):
     assert not hud.progress_visible()
 
 
-def _bar_pixels(hud):
+def _bar_pixels(done, total):
     """The bottom rows of a pill 400 px wide, clear of its rounded corners."""
-    hud.pill.setFixedSize(400, 36)
-    image = hud.pill.grab().toImage()
+    pill = MessagePill()
+    pill.done, pill.total = done, total
+    pill.setFixedSize(400, 36)
+    image = pill.grab().toImage()
     y = image.height() - 3
     return [image.pixelColor(x, y).name() for x in range(image.width())]
 
 
 def test_a_short_batch_paints_one_segment_per_item(qapp):
-    hud = _hud()
-    hud.set_progress(1, 4)
-    row = _bar_pixels(hud)
+    row = _bar_pixels(1, 4)
     fill, track = QColor(THEME.progress_fill).name(), QColor(THEME.bg_well).name()
     assert row[20] == fill and row[150] == track and row[380] == track
     assert row[99] not in (fill, track), "a gap separates the segments"
 
 
 def test_a_long_job_paints_one_continuous_bar(qapp):
-    hud = _hud()
-    hud.set_progress(50, 100)
-    row = _bar_pixels(hud)
+    row = _bar_pixels(50, 100)
     fill, track = QColor(THEME.progress_fill).name(), QColor(THEME.bg_well).name()
     assert set(row[10:198]) == {fill}
     assert set(row[202:390]) == {track}
@@ -189,17 +175,12 @@ def test_zoom_note_survives_a_metadata_refresh(qapp):
     assert hud.lbl_right.text() == "C-41 · preview res" and hud.pill.isHidden()
 
 
-def test_with_no_frame_info_the_zoom_note_passes_as_a_message(qapp):
+def test_the_zoom_note_shows_with_no_frame_info(qapp):
     hud = _hud()
     hud.set_zoom_note("preview res")
-    assert hud.message.text() == "preview res" and hud._message_timer.isActive()
-    hud._expire_message()
-    hud.set_zoom_note("preview res")
-    assert hud.pill.isHidden(), "the same note at the next zoom step shows no second time"
-
-    hud.showMessage("Exporting: a.tif (1/3)", -1)
-    hud.set_zoom_note("HQ off")
-    assert hud.message.text() == "Exporting: a.tif (1/3)"
+    assert hud.lbl_right.text() == "preview res"
+    hud.set_zoom_note("")
+    assert hud.lbl_right.text() == ""
 
 
 def _window(width=1200, height=700):
@@ -214,6 +195,7 @@ def _window(width=1200, height=700):
     for _ in range(2):
         pages.addWidget(QWidget())
     hud = CanvasHud()
+    hud.setFixedHeight(TOP_ROW_HEIGHT)
     layout.addWidget(hud)
     layout.addWidget(pages, 1)
     hud.set_pages(pages)
@@ -267,6 +249,39 @@ def test_the_pill_sits_in_the_strip_and_over_the_picture_when_it_does_not_fit(qa
     assert pill.parentWidget() is hud and not pill.isHidden()
 
 
+def test_a_message_or_a_job_moves_onto_the_photo_when_another_row_takes_the_header(qapp):
+    hud, pages = _window()
+    pill = hud.pill
+    hud.showMessage("Exporting: a.tif (1/3)", -1)
+    hud.set_abortable(True)
+    assert pill.parentWidget() is hud
+
+    hud.hide()
+    assert pill.parentWidget() is pages.currentWidget() and pill.isVisible() and hud.abort_button.isVisible()
+    hud.show()
+    assert pill.parentWidget() is hud and pill.isVisible()
+
+
+def test_a_note_for_the_header_alone_never_covers_the_photo(qapp):
+    hud, _pages = _window()
+    pill = hud.pill
+    hud.set_busy("Processing…")
+    assert pill.parentWidget() is hud and pill.isVisible()
+    hud.hide()
+    assert not pill.isVisible()
+    hud.show()
+    assert pill.isVisible()
+
+    # Beside a job, whose Abort has to show, the note is no extra cover.
+    hud.set_abortable(True)
+    hud.hide()
+    assert pill.isVisible()
+    hud.set_abortable(False)
+    assert not pill.isVisible()
+    hud.showMessage("Settings copied")
+    assert pill.isVisible()
+
+
 @pytest.mark.parametrize("info", [True, False])
 @pytest.mark.parametrize("width", [560, 860, 1200])
 def test_abort_stays_in_place_while_a_job_names_its_frames(qapp, info, width):
@@ -288,6 +303,23 @@ def test_abort_stays_in_place_while_a_job_names_its_frames(qapp, info, width):
         fits = hud.message.text() == text
         assert fits == (hud.pill.toolTip() == "")
     assert len(places) == 1
+
+
+@pytest.mark.parametrize("info", [True, False])
+def test_a_pill_that_fills_the_header_shows_whole(qapp, info):
+    hud, _pages = _window()
+    if not info:
+        hud.update_info("", "")
+    hud.set_abortable(True)
+    seen = set()
+    for width in range(300, 800, 11):
+        hud.window().resize(width, 700)
+        hud.showMessage("Exporting: DSC_0001_final_v2.tif (1/9)", -1)
+        for part in (hud.window(), hud):
+            part.layout().activate()
+        seen.add(hud.pill.parentWidget())
+        assert hud.pill.parentWidget().rect().contains(hud.pill.geometry()), width
+    assert hud in seen
 
 
 @pytest.mark.parametrize("info", [True, False])
@@ -317,25 +349,22 @@ def _place(hud):
 
 
 def test_the_pill_over_the_photo_stays_narrow_and_on_top(qapp):
-    hud, pages = _window(width=1800)
-    hud.update_info("", "")
+    hud, pages = _window()
     page = pages.currentWidget()
     hud.showMessage(_LONG, 5000)
     assert hud.pill.parentWidget() is page and hud.pill.width() <= 640
     late = QWidget(page)
     late.setGeometry(page.rect())
     late.show()
-    hud.showMessage("Settings copied")
+    hud.showMessage(_LONG + "Again.", 5000)
     assert page.children().index(hud.pill) > page.children().index(late)
 
 
-@pytest.mark.parametrize("info", [True, False])
-def test_an_advisory_shows_whole_over_the_photo_and_cut_in_the_strip(qapp, info):
-    hud, pages = _window()
-    if not info:
-        hud.update_info("", "")
+@pytest.mark.parametrize("room", [True, False])
+def test_an_advisory_shows_whole_over_the_photo_and_cut_in_the_strip(qapp, room):
+    hud, pages = _window(width=1200 if room else 280)
     hud.set_advisory(_LONG)
-    if info:
+    if room:
         assert hud.pill.parentWidget() is hud and "…" in hud.message.text() and hud.pill.toolTip()
     else:
         assert hud.pill.parentWidget() is pages.currentWidget()
@@ -376,8 +405,7 @@ def test_the_longer_side_takes_room_the_other_does_not_need(qapp, job):
 
 def test_a_floating_pill_follows_the_page_and_its_width(qapp):
     hud, pages = _window()
-    hud.update_info("", "")
-    hud.showMessage(_LONG, -1)
+    hud.showMessage(_LONG, 5000)
     hud.window().layout().activate()
     pages.setCurrentIndex(1)
     assert hud.pill.parentWidget() is pages.widget(1) and not hud.pill.isHidden()
@@ -406,8 +434,7 @@ def test_a_click_beside_abort_never_reaches_the_picture(qapp):
         def mousePressEvent(self, a0):
             presses.append(a0.position())
 
-    hud, pages = _window()
-    hud.update_info("", "")
+    hud, pages = _window(300)
     pages.setCurrentIndex(pages.addWidget(Page()))
     hud.showMessage("Exporting: a.tif (1/3)", -1)
     hud.set_abortable(True)
@@ -561,15 +588,16 @@ def _config(**meta):
 def test_info_off_shows_nothing():
     from negpy.desktop.view.canvas.hud import INFO_OFF, frame_info
 
-    assert frame_info(INFO_OFF, _config(), "roll.nef", "4032 x 3024 px", ["Paper"]) == ("", "")
+    assert frame_info(INFO_OFF, _config(), "4032 x 3024 px", ["Paper"]) == ("", "")
 
 
-def test_info_basic_is_name_size_and_the_brief_recipe():
+def test_info_basic_is_size_and_the_brief_recipe():
+    """The header names the frame and its place, so neither is in here."""
     from negpy.desktop.view.canvas.hud import INFO_BASIC, frame_info
 
     recipe = ["Crystal Archive", "Print Density 1.10", "Grade ISO-R 2"]
-    assert frame_info(INFO_BASIC, _config(), "roll.nef", "4032 x 3024 px", recipe, "3 / 36", "Crystal") == (
-        "roll.nef · 4032 x 3024 px",
+    assert frame_info(INFO_BASIC, _config(), "4032 x 3024 px", recipe, "Crystal") == (
+        "4032 x 3024 px",
         "Crystal Archive · Print Density 1.10 · Grade ISO-R 2",
     )
 
@@ -580,17 +608,15 @@ def test_info_full_adds_gear_proof_and_export():
     cfg = _config(
         film="Portra 400", film_iso=400, push_pull=1, camera_make="Nikon", camera_model="Nikon F3", focal_length_mm=50.0, max_aperture=1.4
     )
-    left, right = frame_info(INFO_FULL, cfg, "roll.nef", "4032 x 3024 px", ["Crystal Archive", "Snap +0.20"], "3 / 36", "Crystal")
-    assert left == "3 / 36 · roll.nef · 4032 x 3024 px · Portra 400 @ EI 800 · Nikon F3 · 50mm f/1.4"
+    left, right = frame_info(INFO_FULL, cfg, "4032 x 3024 px", ["Crystal Archive", "Snap +0.20"], "Crystal")
+    assert left == "4032 x 3024 px · Portra 400 @ EI 800 · Nikon F3 · 50mm f/1.4"
     assert right == "Crystal Archive · Snap +0.20 · Print 30 cm @ 300 dpi · Proof: Crystal"
 
 
 def test_info_full_skips_empty_metadata_lines():
     from negpy.desktop.view.canvas.hud import INFO_FULL, frame_info
 
-    left, right = frame_info(INFO_FULL, _config(), "roll.nef", "", [])
-    assert left == "roll.nef"
-    assert right == "Print 30 cm @ 300 dpi"
+    assert frame_info(INFO_FULL, _config(), "", []) == ("", "Print 30 cm @ 300 dpi")
 
 
 def test_a_negative_timeout_holds_the_message_until_cleared(qapp):
@@ -634,11 +660,12 @@ def test_clear_message_leaves_a_newer_message(qapp):
     assert not hud.message.isHidden()
 
 
-def test_the_strip_is_always_as_tall_as_a_bar_row(qapp):
-    from negpy.desktop.view.styles.templates import TOP_ROW_HEIGHT
-
-    hud = _hud()
-    assert hud.minimumHeight() == hud.maximumHeight() == TOP_ROW_HEIGHT
+def test_no_text_or_job_asks_the_header_for_room(qapp):
+    """The buttons beside it keep theirs, and a pill that finds too little floats."""
+    hud, _pages = _window()
+    hud.showMessage(_LONG)
+    hud.set_progress(1, 4)
+    assert (hud.minimumSizeHint().width(), hud.minimumSizeHint().height()) == (0, 0)
 
 
 def test_a_bar_track_is_as_tall_as_a_bar_field():
@@ -796,7 +823,7 @@ def test_the_canvas_paints_each_background_in_its_own_color():
         assert canvas._bg_color.name() == color.lower()
 
 
-def test_the_strip_fills_with_the_canvas_background_and_its_text_reads_on_it(qapp):
+def test_frame_info_reads_on_every_canvas_background(qapp):
     from negpy.desktop.view.canvas.toolbar import CANVAS_COLORS
     from negpy.desktop.view.styles.templates import contrast
 
@@ -804,12 +831,8 @@ def test_the_strip_fills_with_the_canvas_background_and_its_text_reads_on_it(qap
         return label.styleSheet().split("color: ")[1][:7]
 
     hud = _hud()
-    hud.update_info("frame.dng", "Grade 2")
     for ground, *_ in CANVAS_COLORS:
         hud.set_ground(ground)
-        image = hud.grab().toImage()
-        for y in (0, hud.height() - 1):
-            assert image.pixelColor(hud.width() // 2, y).name() == ground.lower()
         for label in (hud.lbl_left, hud.lbl_right):
             assert contrast(ink(label), ground) >= 4.5, (ground, ink(label))
 
@@ -831,7 +854,7 @@ def test_text_is_light_up_to_mid_gray():
 
 def test_the_sides_show_their_whole_text_while_it_fits(qapp):
     hud = _hud(width=700)
-    hud.update_info("frame.dng · 6000 × 4000 px", "Digital (Adobe RGB) · Print Density 0.70 (auto) · Grade ISO-R 67 (auto)", "frame.dng")
+    hud.update_info("6000 × 4000 px", "Digital (Adobe RGB) · Print Density 0.70 (auto) · Grade ISO-R 67 (auto)")
     hud.layout().activate()
     assert not hud.lbl_left.is_elided() and not hud.lbl_right.is_elided()
     hud.resize(300, hud.height())

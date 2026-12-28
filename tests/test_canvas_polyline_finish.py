@@ -273,6 +273,7 @@ def test_context_cancel_two_stage() -> None:
 
     controller, window = MagicMock(), MagicMock()
     window.light_table_active.return_value = False
+    window.toolbar.roll_row_shown.return_value = False
     controller.state.proof = None
     controller.state.negative_peek = False
     controller.state.average_peek = False
@@ -300,6 +301,7 @@ def test_context_cancel_closes_a_proof_before_any_tool() -> None:
 
     controller, window = MagicMock(), MagicMock()
     window.light_table_active.return_value = False
+    window.toolbar.roll_row_shown.return_value = False
     _context_cancel(controller, window)
     controller.cancel_proof.assert_called_once_with()
     window.canvas.overlay.cancel_in_progress.assert_not_called()
@@ -313,6 +315,7 @@ def test_context_cancel_closes_the_grain_focuser_before_any_tool() -> None:
 
     controller, window = MagicMock(), MagicMock()
     window.light_table_active.return_value = False
+    window.toolbar.roll_row_shown.return_value = False
     controller.state.proof = None
     controller.state.negative_peek = False
     controller.state.average_peek = False
@@ -389,6 +392,7 @@ def test_context_cancel_leaves_a_view_that_owns_the_canvas_before_any_tool() -> 
     def _fixture():
         controller, window = MagicMock(), MagicMock()
         window.light_table_active.return_value = False
+        window.toolbar.roll_row_shown.return_value = False
         controller.state.proof = None
         controller.state.negative_peek = False
         controller.state.average_peek = False

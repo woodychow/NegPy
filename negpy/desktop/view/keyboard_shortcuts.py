@@ -164,8 +164,7 @@ def _leave_typing(window) -> bool:
         window.right_panel.library_tree.close_filter_bar()
     elif isinstance(focused, QLineEdit) and focused.isClearButtonEnabled():
         focused.clear()
-    # Enter keeps a crop and opens a Light Table frame only where the focus is.
-    (window.file_browser.light_table_view if window.light_table_active() else window.canvas.overlay).setFocus()
+    window.focus_frames()
     return not isinstance(focused, QAbstractSpinBox)
 
 
@@ -173,9 +172,13 @@ def _context_cancel(controller, window) -> None:
     """Esc ladder: whatever has taken the canvas over goes first: the proof view, any peek,
     the before/after split — then the grain focuser loupe, then an armed zone, then
     in-progress tool geometry (polyline points, straighten line, zone pins), then the tool
-    itself (Crop and Draw Region put back what they changed), or the Zone Overlay when no
-    tool is armed."""
+    itself (Crop and Draw Region put back what they changed), or the Roll row and then the
+    Zone Overlay when no tool is armed. The Light Table goes first, after a Roll row over it."""
+    roll_row = window.toolbar.roll_row_shown()
     if window.light_table_active():
+        if roll_row:
+            window.close_roll_row()
+            return
         window.set_light_table(False)
         return
     if controller.state.proof is not None:
@@ -218,6 +221,9 @@ def _context_cancel(controller, window) -> None:
         controller.clear_zone_pins()
         return
     if window.canvas.overlay.cancel_in_progress():
+        return
+    if roll_row:
+        window.close_roll_row()
         return
     if controller.state.active_tool == ToolMode.NONE and controller.state.zones_overlay:
         controller.toggle_zones_overlay(force=False)
@@ -785,7 +791,7 @@ class ShortcutManager:
             ),
             "toggle_shortcut_hints": lambda: controller.session.set_shortcut_hints(not controller.session.state.shortcut_hints),
             "toggle_film_strip": self.window.toggle_film_strip,
-            "toggle_toolbar_mode": self.window.toolbar.toggle_mode,
+            "toggle_toolbar_mode": self.window.toggle_roll_row,
             "toggle_right_panel": self.window.toggle_controls_dock,
             "reset_panel_layout": self.window.reset_panel_layout,
             "edit_toolbar": toolbar.open_toolbar_editor,
@@ -914,6 +920,7 @@ class ShortcutManager:
         self.window.controls_panel.apply_shortcut_tooltips()
         self.window.right_panel.apply_shortcut_tooltips()
         self.window.toolbar.apply_shortcut_tooltips()
+        self.window.file_browser.apply_shortcut_tooltips()
         # The macOS menu bar carries key equivalents of its own; a rebind has to reach them
         # or the retired key keeps working from the menu.
         menus = getattr(self.window, "mac_menus", None)

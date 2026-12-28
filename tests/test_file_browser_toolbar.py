@@ -2,10 +2,14 @@ from types import SimpleNamespace
 
 import pytest
 
+from PyQt6 import sip
 from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QWidget
 
 from negpy.desktop.view.styles.templates import BAR_BUTTON_HEIGHT, TOOLBAR_BUTTON_HEIGHT, BAR_TRACK_BUTTON_HEIGHT
 from negpy.desktop.session import AssetListModel
+from negpy.desktop.view.styles.theme import THEME
 from negpy.desktop.view.sidebar.files import FileBrowser
 
 from conftest import FakeController as _Controller, FakeRepo as _Repo
@@ -21,12 +25,16 @@ def panel(qapp):
     browser.library_tree.resize(300, 400)
     browser.library_tree.show()
     qapp.processEvents()
-    return SimpleNamespace(file_browser=browser, library_tree=browser.library_tree)
+    yield SimpleNamespace(file_browser=browser, library_tree=browser.library_tree)
+    # Left to a garbage collection, the windows could go while the next test paints, which crashes Qt.
+    for window in (browser.library_tree, browser.roll_row, browser):
+        if not sip.isdeleted(window):
+            sip.delete(window)
 
 
 def test_each_section_toolbar_has_its_own_sort(panel):
     """The Film Strip's Sort orders the frames, the Library's the roll list. The strip's sits
-    in the canvas bar, inside a track as tall as the bar's other boxes."""
+    in the header, inside a track as tall as the header's other boxes."""
     browser = panel.file_browser
     tree = panel.library_tree
 
@@ -46,6 +54,48 @@ def test_the_roll_row_buttons_are_icons_and_a_filter_on_takes_the_chip(panel):
     assert browser.sheet_btn.property("filtering") is True
     browser._apply_sheet_filter("all", save=False)
     assert browser.sheet_btn.property("filtering") is False
+
+
+def test_the_strips_filter_button_is_lit_while_a_filter_hides_frames(panel, qapp):
+    browser = panel.file_browser
+    browser.session.state.uploaded_files = [{"name": "Frame_01.tif", "path": "/roll/Frame_01.tif", "hash": "1"}]
+    told = []
+    browser.filtering_changed.connect(told.append)
+
+    browser._apply_sheet_filter("keepers", save=False)
+    assert browser.filter_btn.property("filtering") is True
+    browser._apply_sheet_filter("all", save=False)
+    assert browser.filter_btn.property("filtering") is False
+
+    browser.search_input.setText("Frame")
+    QTest.qWait(400)
+    assert browser.filter_btn.property("filtering") is True
+    browser.clear_search()
+    QTest.qWait(400)
+    assert browser.filter_btn.property("filtering") is False
+    assert told == [True, False, True, False]
+
+
+def test_the_strips_filter_button_is_filled_while_its_row_is_open(panel):
+    browser = panel.file_browser
+    button = browser.filter_btn
+    browser.set_filter_row_open(False)
+    assert not button.isEnabled()  # nothing to filter yet
+    browser.session.state.uploaded_files = [{"name": "Frame_01.tif", "path": "/roll/Frame_01.tif", "hash": "1"}]
+    browser.set_filter_row_open(False)
+    assert button.isEnabled()
+
+    closed = button.grab().toImage()
+    browser.set_filter_row_open(True)
+    assert button.grab().toImage() != closed
+    browser.set_filter_row_open(False)
+    assert button.grab().toImage() == closed
+
+
+def test_the_strips_filter_button_ends_where_the_drag_line_ends(panel):
+    browser = panel.file_browser
+    right = browser.filter_btn.mapTo(browser, browser.filter_btn.rect().topRight()).x() + 1
+    assert browser.width() - right == 3 * THEME.space_md
 
 
 def test_roll_settings_sits_before_apply_and_opens_its_dialog(panel, monkeypatch):
@@ -169,6 +219,38 @@ def test_a_narrow_row_shows_the_save_button_as_its_icon_alone(panel, qapp):
     row.resize(1400, 40)
     qapp.processEvents()
     assert btn.isVisible() and btn.text()
+
+
+def test_a_row_that_opens_narrow_keeps_room_to_type_in_the_filter_box(panel, qapp):
+    """The save button's label goes first, then the roll's name, then the button; all come back with the room."""
+    browser = panel.file_browser
+    row, btn, title = browser.roll_row, browser.save_roll_btn, browser.roll_title
+    browser.session.state.uploaded_files = [
+        {"name": f"Frame_{i:02}.tif", "path": f"/roll/Frame_{i:02}.tif", "hash": str(i)} for i in range(12)
+    ]
+    browser._active_roll_name = lambda: ("", "A roll with a long name")
+    browser._update_tally()
+
+    # In a parent, as in the header: a window of its own would not go under the row's least width.
+    header = QWidget()
+    row.setParent(header)
+    row.resize(320, 40)
+    header.show()
+    row.show()
+    QTest.qWait(20)
+    assert browser.search_input.width() >= 140
+    assert btn.isHidden() and title.isHidden()
+
+    seen = []
+    for width in range(320, 1200, 20):
+        row.resize(width, 40)
+        QTest.qWait(1)
+        qapp.processEvents()
+        parts = (not btn.isHidden(), not title.isHidden(), bool(btn.text()))
+        assert browser.search_input.width() >= 140, (width, parts)
+        if not seen or seen[-1] != parts:
+            seen.append(parts)
+    assert [sum(parts[:2]) + (parts[2] and parts[0]) for parts in seen] == [0, 1, 2, 3]
 
 
 def test_the_save_button_keeps_its_label_while_the_filter_box_keeps_a_usable_width(panel, qapp):

@@ -18,6 +18,7 @@ from negpy.desktop.view.canvas import overlay as overlay_module
 from negpy.desktop.view.canvas.film_view import film_to_texture, film_view, print_film_scale
 from negpy.desktop.view.mac_menu_bar import MacMenuBar
 from negpy.desktop.view.main_window import _PANEL_FITS_TABS_KEY, MainWindow
+from negpy.desktop.view.shortcut_registry import display_key
 from negpy.desktop.view.sidebar.favourites import mirror_slider
 from negpy.desktop.view.sidebar.files import table_color
 from negpy.desktop.view.sidebar.geometry import GeometrySidebar
@@ -1936,7 +1937,7 @@ def test_escape_while_typing_keeps_the_crop_and_drops_a_typed_angle(app):
     app.win.focus_search()
     app.ctl.library_search_finished.emit(3)
     QTest.keyClick(search, Qt.Key.Key_Escape)
-    assert app.win.toolbar.mode() == "roll" and app.win.film_strip_expanded()
+    assert app.win.toolbar.mode() == "photo" and app.win.film_strip_expanded()
 
     angle.setFocus()
     angle.selectAll()
@@ -1945,6 +1946,24 @@ def test_escape_while_typing_keeps_the_crop_and_drops_a_typed_angle(app):
     assert not angle.hasFocus() and app.state.active_tool == ToolMode.NONE
     app.settle()
     assert app.state.config.geometry.fine_rotation == 0.0
+
+
+def test_the_window_opens_with_the_focus_on_the_photo_and_room_for_it(qapp, tmp_path, monkeypatch):
+    monkeypatch.setattr(MainWindow, "_maybe_restore_session", lambda self: None)
+    repo = StorageRepository(str(tmp_path / "edits.db"), str(tmp_path / "settings.db"))
+    repo.initialize()
+    repo.save_global_setting("film_strip_height", 900)  # from a taller window
+    run = _App(tmp_path)
+    try:
+        run.win.activateWindow()
+        _until(lambda: QApplication.activeWindow() is run.win, "the window is in front")
+        assert QApplication.focusWidget() is run.overlay
+        assert run.canvas.height() >= 200
+        run.win.resize(1300, 700)
+        QApplication.processEvents()
+        assert run.canvas.height() >= 200
+    finally:
+        _shut(run)
 
 
 def test_a_layout_from_before_the_tab_row_grew_opens_with_every_tab_once(qapp, tmp_path, monkeypatch):
@@ -1994,15 +2013,10 @@ def test_the_message_pill_belongs_to_the_real_window(app):
         assert hud.message.text() == "Could not write a.tif", "the load does not wipe out a message"
         hud.showMessage("")
         assert hud.message.text() == "Processing…", "and says so again after it"
-
-        hud.update_info("", "")
-        assert hud.pill.isHidden(), "with no strip the note would cover the photo"
-        hud.update_info("a.tif", "Grade 2")
         win.loading_overlay._timeout.timeout.emit()
         assert hud.pill.isHidden(), "it ends with the scrim, also when no picture comes"
-        hud.update_info("", "")
 
-        hud.showMessage("Settings copied")
+        hud.showMessage("Re-shoot as Lossless Compressed, or convert the file to DNG. " * 4)
         assert hud.pill.parentWidget() is win.central_stack.currentWidget()
         spot = hud.pill.mapTo(win, hud.pill.rect().center())
         assert win.childAt(spot) in (win.canvas, *win.canvas.findChildren(QWidget)), "the photo below keeps the mouse"
@@ -2016,3 +2030,95 @@ def test_the_message_pill_belongs_to_the_real_window(app):
         hud.withdraw_undo()
         hud.showMessage("")
         win._refresh_image_info()
+
+
+def test_the_header_and_the_strip_work_together_in_the_real_window(app):
+    app.open()
+    win, tb, browser = app.win, app.win.toolbar, app.win.file_browser
+    win._refresh_image_info()
+    assert tb.title_label.text() == "photo.tif" and tb.isAncestorOf(win.canvas.hud)
+    try:
+        for close in (browser.filter_btn, tb.btn_roll_close):
+            browser.filter_btn.click()
+            assert tb.roll_row_shown() and browser._filter_row_open
+            close.click()
+            assert not tb.roll_row_shown() and not browser._filter_row_open
+            assert win.focusWidget() is app.overlay, "Enter keeps a crop only from there"
+
+        browser.filtering_changed.emit(True)
+        assert tb.btn_lt_filter.property("filtering")
+        browser.filtering_changed.emit(False)
+
+        win.set_film_strip_expanded(True)
+        whole = sum(win.strip_splitter.sizes())
+        win.strip_splitter.setSizes([whole - 260, 260])
+        win._on_strip_splitter_moved()
+        height, size = win.strip_splitter.sizes()[1], win.size()
+        win.toggle_film_strip()
+        win.strip_splitter.setSizes([whole, 0])
+        win.resize(size.width(), size.height() + 200)
+        app.settle()
+        win.toggle_film_strip()
+        assert win.strip_splitter.sizes()[1] == height
+        win.resize(size)
+
+        keys = win.shortcut_manager.bindings
+        try:
+            win.shortcut_manager.apply_bindings({**keys, "focus_search": "Ctrl+Alt+Y", "roll_settings": "Ctrl+Alt+U"})
+            for button, key in ((browser.filter_btn, "Ctrl+Alt+Y"), (browser.roll_settings_btn, "Ctrl+Alt+U")):
+                assert display_key(key) in button.toolTip()
+        finally:
+            win.shortcut_manager.apply_bindings(keys)
+    finally:
+        win.toolbar.set_mode("photo")
+        path, app.state.current_file_path = app.state.current_file_path, ""
+        win._refresh_image_info()
+        assert tb.title_label.text() == ""
+        app.state.current_file_path = path
+        win._refresh_image_info()
+
+
+def test_a_hidden_part_gives_its_focus_to_the_photo(app):
+    app.open()
+    win = app.win
+    win.drawer.show()
+    takes_focus = Qt.FocusPolicy.TabFocus.value
+    box = next(w for w in win.drawer.findChildren(QWidget) if w.isVisible() and w.isEnabled() and w.focusPolicy().value & takes_focus)
+    try:
+        for hide, holder in (
+            (win.toggle_controls_dock, box),
+            (win.toggle_side_panels, box),
+            (win.toggle_film_strip, win.file_browser.list_view),
+        ):
+            win.drawer.show()
+            win.set_film_strip_expanded(True)
+            holder.setFocus()
+            assert win.focusWidget() is holder
+            hide()
+            assert not holder.isVisible() and win.focusWidget() is app.overlay, "the header's first button would show a box"
+    finally:
+        win.drawer.show()
+        win.set_film_strip_expanded(True)
+
+
+def test_a_resize_leaves_in_the_header_what_fits(app):
+    app.open()
+    win, tb = app.win, app.win.toolbar
+    before = win.size()
+
+    def shown():
+        parts = (tb.title_label, tb.btn_zoom, tb.tool_hint, tb._tool_slider)
+        return [part is not None and part.isVisible() for part in parts]
+
+    app.ctl.set_active_tool(ToolMode.DUST_PICK)
+    try:
+        for size in ((1100, 720), (1680, 1000), (1200, 800), (1900, 1050), (1100, 720), (1500, 900)):
+            win.resize(*size)
+            app.settle()
+            after_resize = shown()
+            tb._relayout()
+            assert after_resize == shown(), size
+    finally:
+        app.ctl.set_active_tool(ToolMode.NONE)
+        win.resize(before)
+        app.settle()

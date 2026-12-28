@@ -2,10 +2,10 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QWidget
 
 from negpy.desktop.view import main_window
 from negpy.desktop.view.main_window import MainWindow
@@ -16,53 +16,57 @@ from negpy.desktop.view.widgets.strip_splitter import StripSplitter
 @pytest.fixture
 def win(qapp):
     splitter = StripSplitter()
-    pane = QWidget()
     strip = QWidget()
     strip.light_table_view = QWidget()
-    QVBoxLayout(pane).addWidget(strip)
     toolbar = MagicMock()
     toolbar.isAncestorOf.return_value = False
-    toolbar.sizeHint.return_value = QSize(400, 30)
+    toolbar.mode.return_value = "photo"
+    toolbar.roll_row_shown.side_effect = lambda: toolbar.mode() == "roll"
+    toolbar.set_mode.side_effect = lambda mode: setattr(toolbar.mode, "return_value", mode)
     splitter.addWidget(QWidget())
-    splitter.addWidget(pane)
+    splitter.addWidget(strip)
     splitter.resize(400, 800)
     splitter.show()
     splitter.setSizes([500, 300])
     qapp.processEvents()
     win = SimpleNamespace(
         file_browser=strip,
-        strip_pane=pane,
         strip_splitter=splitter,
         toolbar=toolbar,
         canvas=MagicMock(),
+        focusWidget=splitter.focusWidget,
         _strip_open_height=300,
         _strip_opened_for_search=False,
         light_table_active=lambda: False,
-        _strip_handle_width=splitter.handleWidth(),
         controller=MagicMock(),
         state=SimpleNamespace(canvas_bg_index=0),
     )
-    for name in ("film_strip_expanded", "set_film_strip_expanded", "_apply_strip_constraints"):
+    for name in (
+        "film_strip_expanded",
+        "set_film_strip_expanded",
+        "focus_search",
+        "open_roll_row",
+        "close_roll_row",
+        "focus_frames",
+        "_set_shown",
+    ):
         setattr(win, name, getattr(MainWindow, name).__get__(win))
     yield win
     splitter.hide()
 
 
-def test_a_collapsed_strip_is_its_toolbar_and_the_canvas_takes_the_rest(win, qapp):
+def test_a_hidden_strip_leaves_the_canvas_the_whole_height(win, qapp):
     before = win.strip_splitter.sizes()
-    handle = win.strip_splitter.handleWidth()
 
     MainWindow.toggle_film_strip(win)
     qapp.processEvents()
-    assert win.strip_splitter.handleWidth() == 0, "the canvas sits on the toolbar"
-    assert win.strip_splitter.sizes()[1] == 30
+    assert win.strip_splitter.widget(0).height() == win.strip_splitter.height()
     assert win.file_browser.isHidden()
     win.controller.session.repo.save_global_setting.assert_called_with("section_expanded_frames", False)
 
     MainWindow.toggle_film_strip(win)
     qapp.processEvents()
-    assert win.strip_splitter.sizes()[1] == before[1]
-    assert win.strip_splitter.handleWidth() == handle
+    assert win.strip_splitter.sizes() == before
     assert not win.file_browser.isHidden()
 
 
@@ -121,7 +125,7 @@ def test_the_drag_line_is_easy_to_grab_and_gone_with_the_strip(win, qapp):
 
     win.set_film_strip_expanded(False)
     qapp.processEvents()
-    assert handle.contentsRect().isEmpty() and handle.height() == 0
+    assert handle.isHidden()
 
 
 def test_only_an_open_strip_saves_its_height(win):
@@ -134,7 +138,23 @@ def test_only_an_open_strip_saves_its_height(win):
     win.set_film_strip_expanded(True)
     save.reset_mock()
     MainWindow._on_strip_splitter_moved(win)
-    save.assert_called_once_with("film_strip_splitter_sizes", win.strip_splitter.sizes())
+    save.assert_called_once_with("film_strip_height", win.strip_splitter.sizes()[1])
+
+
+@pytest.mark.parametrize(
+    "saved, height",
+    [
+        ({}, 247),
+        # An older build saved the strip with the toolbar below it.
+        ({"film_strip_splitter_sizes": [600, 353]}, 300),
+        ({"film_strip_splitter_sizes": [600, 353], "film_strip_height": 210}, 210),
+        ({"film_strip_splitter_sizes": "broken"}, 247),
+    ],
+)
+def test_the_strip_keeps_the_height_an_older_build_saved(saved, height):
+    repo = MagicMock()
+    repo.get_global_setting.side_effect = lambda key, default=None: saved.get(key, default)
+    assert main_window._saved_strip_height(repo) == height
 
 
 def test_the_filter_key_opens_the_roll_row_and_the_strip(win):
@@ -143,7 +163,7 @@ def test_the_filter_key_opens_the_roll_row_and_the_strip(win):
 
     MainWindow.focus_search(win)
 
-    win.toolbar.set_mode.assert_called_once_with("roll", for_search=True)
+    win.toolbar.set_mode.assert_called_once_with("roll")
     assert win.film_strip_expanded()
     win.file_browser.focus_search.assert_called_once()
 
@@ -159,6 +179,19 @@ def test_the_filter_key_opens_the_roll_filter_on_the_library_tab(win, group, has
 
     assert tree.focus_filter_bar.called is (group == "library")
     assert win.file_browser.focus_search.called is not opens_rolls
+
+
+def test_the_filter_button_opens_the_header_row_with_the_library_tab_open(win):
+    win.file_browser.focus_search = MagicMock()
+    win.drawer = SimpleNamespace(isVisible=lambda: True)
+    tree = SimpleNamespace(focus_filter_bar=MagicMock(return_value=True))
+    win.right_panel = SimpleNamespace(active_group_key=lambda: "library", library_tree=tree)
+
+    MainWindow.toggle_roll_row(win)
+
+    assert win.toolbar.mode() == "roll"
+    win.file_browser.focus_search.assert_called_once()
+    tree.focus_filter_bar.assert_not_called()
 
 
 @pytest.mark.parametrize("on_table", [True, False])
@@ -187,7 +220,7 @@ def test_leaving_the_search_puts_the_strip_back(win, was_open):
     MainWindow.leave_search(win)
 
     assert win.film_strip_expanded() is was_open
-    win.toolbar.leave_search_mode.assert_called_once_with()
+    assert win.toolbar.mode() == "photo"
     assert win.file_browser.clear_search.call_count == 3
 
 
@@ -203,7 +236,7 @@ def test_leaving_the_search_keeps_a_strip_opened_by_hand(win):
     assert win.film_strip_expanded()
 
 
-def test_a_search_in_the_light_table_saves_nothing_about_the_strip(win):
+def test_a_search_in_the_light_table_leaves_the_strip_alone(win):
     win.set_film_strip_expanded(False, persist=False)
     win.light_table_active = lambda: True
     win.file_browser.focus_search = win.file_browser.clear_search = MagicMock()
@@ -211,11 +244,30 @@ def test_a_search_in_the_light_table_saves_nothing_about_the_strip(win):
     save.reset_mock()
 
     MainWindow.focus_search(win)
-    assert win.film_strip_expanded()
+    assert win.toolbar.mode() == "roll"
+    assert not win.film_strip_expanded()
     MainWindow.leave_search(win)
 
     assert not win.film_strip_expanded()
     save.assert_not_called()
+
+
+def test_the_filter_button_closes_the_row_and_keeps_the_filter_and_the_strip(win):
+    win.set_film_strip_expanded(False)
+    win.file_browser.focus_search, win.file_browser.clear_search = MagicMock(), MagicMock()
+
+    MainWindow.toggle_roll_row(win)
+    assert win.toolbar.mode() == "roll"
+    win.file_browser.focus_search.assert_called_once()
+
+    MainWindow.toggle_roll_row(win)
+    assert win.toolbar.mode() == "photo"
+    win.file_browser.clear_search.assert_not_called()
+
+    # The strip counts as opened by hand from here, so a later search leaves it open.
+    MainWindow.focus_search(win)
+    MainWindow.leave_search(win)
+    assert win.film_strip_expanded()
 
 
 @pytest.mark.parametrize("found", [0, 3])
@@ -228,4 +280,3 @@ def test_leaving_the_search_keeps_the_strip_that_holds_library_results(win, foun
     MainWindow.leave_search(win)
 
     assert win.film_strip_expanded() is bool(found)
-    assert win.toolbar.keep_search_mode.called is bool(found)

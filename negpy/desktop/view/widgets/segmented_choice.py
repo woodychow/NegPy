@@ -88,10 +88,13 @@ class _MenuButton(QPushButton):
 
 class MenuButton(_MenuButton):
     """A button with a chevron that opens a menu of actions: the owner sets the text and fills
-    `choice_menu`."""
+    `choice_menu`. Without the chevron the owner styles it too."""
 
-    def __init__(self, tooltip: str, parent=None):
+    def __init__(self, tooltip: str, parent=None, chevron: bool = True):
         super().__init__(tooltip, parent)
+        self._shows_chevron = chevron
+        if not chevron:
+            return
         self._chevron = qta.icon("fa5s.chevron-down", color=THEME.text_secondary, color_disabled=THEME.text_muted)
         self._chevron_size = THEME.font_size_small
         self._chevron_inset = THEME.space_2xl
@@ -107,6 +110,8 @@ class MenuButton(_MenuButton):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
+        if not self._shows_chevron:
+            return
         s = self._chevron_size
         mode = self._chevron.Mode.Normal if self.isEnabled() else self._chevron.Mode.Disabled
         pix = self._chevron.pixmap(s, s, mode)

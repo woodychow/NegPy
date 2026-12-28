@@ -28,6 +28,7 @@ from negpy.desktop.view.styles.color_vision import palette_for
 from negpy.desktop.view.styles.templates import (
     CARD_RAIL,
     COMPACT_BUTTON_HEIGHT,
+    TOP_ROW_HEIGHT,
     clipping_sweep,
     compact_button,
     gradient_icon,
@@ -227,7 +228,7 @@ class RightPanel(QWidget):
 
         # Spills into a » menu when the panel is narrowed.
         self.group_switcher = OverflowBar(
-            height=58,
+            height=TOP_ROW_HEIGHT,
             min_item=PanelTab.min_width([spec[1] for spec in group_specs], stacked=True),
             inset=CARD_RAIL - THEME.space_xs,
         )

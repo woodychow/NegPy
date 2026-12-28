@@ -1470,6 +1470,8 @@ class FileBrowser(QWidget):
     file_selected = pyqtSignal(str)
     library_requested = pyqtSignal(bool)  # reveal the library (arg: import a first roll if unset)
     light_table_opened = pyqtSignal()
+    filter_toggled = pyqtSignal()  # open or close the Roll row
+    filtering_changed = pyqtSignal(bool)  # whether a filter hides frames
 
     def __init__(self, controller: AppController):
         super().__init__()
@@ -1561,11 +1563,6 @@ class FileBrowser(QWidget):
 
         self.roll_settings_btn = QToolButton()
         self.roll_settings_btn.setIcon(qta.icon("mdi6.tag-outline", color=THEME.text_primary))
-        self.roll_settings_btn.setToolTip(
-            tooltip_with_shortcut(
-                tr("Roll Settings: tag gear, film and process details on this frame, the selection or the whole roll."), "roll_settings"
-            )
-        )
         self.roll_settings_btn.clicked.connect(self._open_roll_settings_dialog)
 
         for btn in (self.sort_btn, self.sheet_btn):
@@ -1575,10 +1572,11 @@ class FileBrowser(QWidget):
             btn.setIconSize(icon_size)
             btn.setFixedHeight(btn_height)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        # 1 while the save button shows its icon alone, for want of room for its label.
+        # How many parts the row has given up for the filter box's room: see _fit_roll_row.
         self._roll_fit = 0
         self._save_label = ""
         self._save_named_width = 0
+        self._save_icon_width = 0
         self._save_roll_wanted = False
         # Naming the save button changes its width, which re-enters the row's layout when done
         # from inside the filter box's resize.
@@ -1627,6 +1625,7 @@ class FileBrowser(QWidget):
         self.tally_label = ElidedLabel("")
         self.roll_title = QWidget()
         self.roll_title.setMaximumWidth(_ROLL_TITLE_MAX_WIDTH)
+        self.roll_title.setFixedHeight(BAR_BUTTON_HEIGHT)
         title_col = QVBoxLayout(self.roll_title)
         title_col.setContentsMargins(THEME.space_sm, 0, THEME.space_sm, 0)
         title_col.setSpacing(0)
@@ -1647,6 +1646,8 @@ class FileBrowser(QWidget):
         self._make_grid(self.light_table_view, self._light_table_delegate)
         self.light_table_view.setSelectionModel(self.list_view.selectionModel())
         self._film_key: Optional[tuple] = None
+        self._filter_key: Optional[tuple] = None
+        self._filter_row_open = False
         self._film_geometry: Optional[FilmGeometry] = None
         # The rebate prints as the roll's mean print D-max, measured once per thumbnail pixmap.
         self._rebate_tone: Optional[tuple[int, int, int]] = None
@@ -1734,7 +1735,7 @@ class FileBrowser(QWidget):
         self.roll_row = QWidget()
         roll_layout = QHBoxLayout(self.roll_row)
         roll_layout.setContentsMargins(0, 0, 0, 0)
-        roll_layout.setSpacing(THEME.space_sm)
+        roll_layout.setSpacing(THEME.space_md)
         self._title_separator = self._create_separator()
         self._title_separator.setVisible(False)
         for widget in (self.roll_title, self.save_roll_btn, self.hot_folder_btn, self._title_separator):
@@ -1748,12 +1749,36 @@ class FileBrowser(QWidget):
         roll_layout.addWidget(self.apply_btn)
         roll_layout.addWidget(self.roll_menu_btn)
 
-        layout.addWidget(self.list_view, 1)
-        layout.addWidget(self.empty_label, 1)
+        # At the strip's end, on the table: opens the Roll row above the photo.
+        self.filter_btn = QToolButton()
+        self.filter_btn.setFixedSize(BAR_BUTTON_HEIGHT, BAR_BUTTON_HEIGHT)
+        self.filter_btn.setIconSize(QSize(14, 14))
+        self.filter_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apply_shortcut_tooltips()
+        self.filter_btn.clicked.connect(self.filter_toggled)
+        self._rail = QWidget()
+        self._rail.setObjectName("strip_rail")
+        self._rail.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        rail = QVBoxLayout(self._rail)
+        # Its chip ends where the drag line above the strip ends.
+        rail.setContentsMargins(THEME.space_sm, 0, 3 * THEME.space_md, 0)
+        rail.addWidget(self.filter_btn, 0, Qt.AlignmentFlag.AlignTop)
+
+        strip = QHBoxLayout()
+        strip.setSpacing(0)
+        strip.addWidget(self.list_view, 1)
+        strip.addWidget(self.empty_label, 1)
+        strip.addWidget(self._rail)
+        layout.addLayout(strip, 1)
 
         # Applied after list_view exists: the filter prunes the selection against the view.
         saved_sheet = self.session.repo.get_global_setting("sheet_filter") or "all"
         self._apply_sheet_filter(str(saved_sheet), save=False)
+
+    def apply_shortcut_tooltips(self) -> None:
+        roll = tr("Roll Settings: tag gear, film and process details on this frame, the selection or the whole roll.")
+        self.roll_settings_btn.setToolTip(tooltip_with_shortcut(roll, "roll_settings"))
+        self.filter_btn.setToolTip(wrap_tooltip(tooltip_with_shortcut(tr("Filter and sort the frames, and roll commands"), "focus_search")))
 
     def _connect_signals(self) -> None:
         self.library_tree.folder_roll_created.connect(self._maybe_suggest_gear)
@@ -1835,6 +1860,7 @@ class FileBrowser(QWidget):
             bool(self.controller.half_frame_mode_for_roll(state.active_roll_id)) if state.active_roll_id else bool(asset.get("half"))
         )
         table = table_color(state.canvas_bg_index)
+        self._sync_filter_button(table)
         key = (
             (meta.film_stock_id, meta.film, meta.film_manufacturer, meta.film_color_type, meta.format, meta.format_other),
             (config.process.process_mode, config.process.positive_source, config.exposure.paper_black),
@@ -1983,7 +2009,9 @@ class FileBrowser(QWidget):
         """The save button's label, or its icon alone while the row has no room for the label."""
         btn = self.save_roll_btn
         text, sheet = icon_text(self._save_label), labeled_toggle_qss()
-        # Measured named every time, so the room check holds the current label's width.
+        # Measured both ways every time, so the room check holds the current label's width.
+        name_labeled_button(btn, text, sheet, False)
+        self._save_icon_width = btn.sizeHint().width()
         name_labeled_button(btn, text, sheet, True)
         self._save_named_width = btn.sizeHint().width()
         if self._roll_fit:
@@ -2218,6 +2246,35 @@ class FileBrowser(QWidget):
             names.append(tr("Unmarked Only"))
         return names
 
+    def set_filter_row_open(self, on: bool) -> None:
+        self._filter_row_open = on
+        self._sync_filter_button(table_color(self.session.state.canvas_bg_index))
+
+    def _sync_filter_button(self, table: str) -> None:
+        """Quiet on the table color, filled while its row is open; the chip of a chosen item while a filter hides frames."""
+        loaded, opened = bool(self.session.state.uploaded_files), self._filter_row_open
+        filtering = bool(loaded and self._active_frame_filters())
+        self.filter_btn.setEnabled(loaded or opened)
+        key = (table, filtering, opened)
+        if key == self._filter_key:
+            return
+        self._filter_key = key
+        self._rail.setStyleSheet(f"QWidget#strip_rail {{ background-color: {table}; }}")
+        quiet = ink_on(THEME.text_secondary, table)
+        ink = THEME.text_primary if filtering else ink_on(THEME.text_primary, table) if opened else quiet
+        self.filter_btn.setIcon(qta.icon("fa5s.filter", color=ink, color_disabled=with_alpha(quiet, 110)))
+        fill = with_alpha(quiet, 30).name(QColor.NameFormat.HexArgb)
+        self.filter_btn.setStyleSheet(
+            ""
+            if filtering
+            else f"QToolButton {{ background: {fill if opened else 'transparent'}; border: 1px solid transparent; }}"
+            f"QToolButton:hover {{ background: {fill}; }} QToolButton:focus {{ border-color: {quiet}; }}"
+        )
+        self.filter_btn.setProperty("filtering", filtering)
+        self.filter_btn.style().unpolish(self.filter_btn)
+        self.filter_btn.style().polish(self.filter_btn)
+        self.filtering_changed.emit(filtering)
+
     def _on_thumbnail_refresh_progress(self, text: str) -> None:
         self._refresh_progress = text
         self._update_tally()
@@ -2230,8 +2287,7 @@ class FileBrowser(QWidget):
         files = self.session.state.uploaded_files
         self._sync_hot_folder()
         if not files:
-            self.roll_title.setVisible(False)
-            self._title_separator.setVisible(False)
+            self._show_roll_title(False)
             self._show_save_roll(False)
             return
         keepers = sum(1 for f in files if f.get("keeper"))
@@ -2262,9 +2318,12 @@ class FileBrowser(QWidget):
         else:
             tooltip = roll_name if label != roll_name else ""
         self.roll_title.setToolTip(tooltip)
-        self.roll_title.setVisible(True)
-        self._title_separator.setVisible(True)
+        self._show_roll_title(True)
         self._show_save_roll(not roll_name)
+
+    def _show_roll_title(self, on: bool) -> None:
+        self.roll_title.setVisible(on and self._roll_fit < 2)
+        self._title_separator.setVisible(on and self._roll_fit < 2)
 
     def _active_roll_name(self) -> tuple[str, str]:
         """The full name of the roll the Film Strip's frames came from, if any, and the label
@@ -2328,7 +2387,7 @@ class FileBrowser(QWidget):
                 self._label_save_roll_button(to_folder)
                 # The label's width decides whether the button fits beside the filter box.
                 self._fit_roll_row()
-        self.save_roll_btn.setVisible(wanted)
+        self.save_roll_btn.setVisible(wanted and self._roll_fit < 3)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         # Events still reach the filter while the browser is torn down, after its attributes are gone.
@@ -2337,14 +2396,25 @@ class FileBrowser(QWidget):
         return False
 
     def _fit_roll_row(self) -> None:
-        """The save button shows its icon alone while its label would leave the filter box narrower than _FILTER_ROOM."""
-        label = self._save_named_width - self.save_roll_btn.sizeHint().width() if self._roll_fit else 0
-        room = self.search_input.width() - label
+        """While the filter box would be narrower than _FILTER_ROOM, the row gives up the save button's
+        label (1), then the roll's name (2), then the save button (3), which the ⋮ menu has too."""
+        save, titled = self._save_roll_wanted, bool(self.session.state.uploaded_files)
+        gains = [
+            self._save_named_width - self._save_icon_width if save else 0,
+            min(self.roll_title.sizeHint().width(), _ROLL_TITLE_MAX_WIDTH) if titled else 0,
+            self._save_icon_width if save else 0,
+        ]
+        whole = self.search_input.width() - sum(gains[: self._roll_fit])
         # A step back needs a margin: a width right at the edge must not flicker.
-        fit = 0 if room >= _FILTER_ROOM + (THEME.space_2xl if self._roll_fit else 0) else 1
+        rooms = [whole + sum(gains[:step]) - (THEME.space_2xl if self._roll_fit > step else 0) for step in range(3)]
+        fit = next((step for step, room in enumerate(rooms) if room >= _FILTER_ROOM), 3)
         if fit != self._roll_fit:
             self._roll_fit = fit
             self._name_save_roll_button()
+            self._show_roll_title(titled)
+            self.save_roll_btn.setVisible(save and fit < 3)
+            # A box at its least width gets no resize from this step, so the next one is checked here.
+            self._fit_timer.start()
 
     def _on_adjust_half_frame_split(self, path: str, base_hash: str) -> None:
         """Open the rectangle editor for one file, defaulting Apply to just that

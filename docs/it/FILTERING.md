@@ -1,6 +1,6 @@
 # Filtrare la Striscia pellicola
 
-La casella di ricerca nella riga Rullino della barra degli strumenti filtra la Striscia pellicola per nome file, oppure con termini come `film:portra iso:>=400` (vedi la [Guida utente](../../negpy/translations/USER_GUIDE.it.md), §2). L'ordinamento, la modalità Cartella monitorata ed "Esporta rullino" usano solo l'insieme visibile (filtrato).
+La casella del filtro (`Ctrl+F`, o il pulsante del filtro sulla Striscia pellicola) filtra la Striscia pellicola per nome file, oppure con termini come `film:portra iso:>=400` (vedi la [Guida utente](../../negpy/translations/USER_GUIDE.it.md), §2). L'ordinamento, la modalità Cartella monitorata ed "Esporta rullino" usano solo l'insieme visibile (filtrato).
 
 ## Modalità semplice (predefinita)
 

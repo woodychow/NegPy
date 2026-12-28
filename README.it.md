@@ -72,7 +72,7 @@ La traduzione italiana copre tutta l'interfaccia, i messaggi, la visita guidata,
 
 Il modo consigliato è eseguire NegPy dal codice sorgente: ricevi ogni correzione appena arriva su `main`, e il sistema non mostra avvisi per un'app non firmata. La guida [Contribuire](docs/it/CONTRIBUTING.md#configurazione-per-lo-sviluppo) contiene i passaggi: installa `uv` e `rustup`, poi esegui `make install` e `make run`.
 
-Puoi anche scaricare la versione per il tuo sistema dalla [pagina delle versioni](https://github.com/marcinz606/NegPy/releases). Quando esce una nuova versione, compare un punto sul menu ⋯, e **Aggiorna alla vX.Y.Z…** nel suo menu Aiuto la installa. Le versioni non sono firmate, quindi aspettati un avviso al primo avvio.
+Puoi anche scaricare la versione per il tuo sistema dalla [pagina delle versioni](https://github.com/marcinz606/NegPy/releases). Quando esce una nuova versione, compare un punto sul menu ⋯, e **Aggiorna alla vX.Y.Z…** nel suo menu Aiuto la installa. Su Mac lo fa il pulsante verde di download sopra la foto. Le versioni non sono firmate, quindi aspettati un avviso al primo avvio.
 
 ### Linux
 

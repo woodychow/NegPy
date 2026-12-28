@@ -71,10 +71,13 @@ def _window():
         state=SimpleNamespace(selected_file_idx=0),
     )
     win.toolbar.set_light_table = lambda on: setattr(win.toolbar, "light_table", on)
+    win.toolbar.roll_row_shown = lambda: False
     win.film_strip_expanded = lambda: win.strip_open
     win.set_film_strip_expanded = lambda on, persist=True: setattr(win, "strip_open", on)
     win.controller.session.asset_model.actual_to_display.return_value = -1
     win.light_table_active = lambda: MainWindow.light_table_active(win)
+    win.focusWidget = lambda: None
+    win._set_shown = lambda part, shown: MainWindow._set_shown(win, part, shown)
     return win
 
 

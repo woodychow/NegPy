@@ -319,7 +319,7 @@ class PreferencesDialog(QDialog):
         shortcuts, toolbar, layout = _buttons(
             (
                 (tr("Customize Shortcuts…"), "fa5s.keyboard", tr("Change the keys for each action"), self._open_shortcut_editor),
-                (tr("Edit Toolbar…"), "fa5s.wrench", tr("Choose the buttons on the canvas bar"), self._open_toolbar_editor),
+                (tr("Edit Toolbar…"), "fa5s.wrench", tr("Choose the buttons in the header above the photo"), self._open_toolbar_editor),
                 (tr("Reset Panel Layout"), "fa5s.thumbtack", tr("Move every panel back to its default place"), self._reset_panel_layout),
             )
         )

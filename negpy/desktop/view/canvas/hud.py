@@ -5,9 +5,9 @@ from typing import Any, List, Optional, Tuple
 
 from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QTextLayout, QTextLine
-from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QStackedWidget, QWidget
+from PyQt6.QtWidgets import QApplication, QHBoxLayout, QLabel, QLayout, QStackedWidget, QWidget
 
-from negpy.desktop.view.styles.templates import BAR_BUTTON_HEIGHT, TOP_ROW_HEIGHT, compact_button, ink_on, labeled_action, wrap_tooltip
+from negpy.desktop.view.styles.templates import BAR_BUTTON_HEIGHT, compact_button, ink_on, labeled_action, wrap_tooltip
 from negpy.desktop.view.styles.theme import THEME
 from negpy.desktop.view.widgets.elided_label import ElidedLabel
 from negpy.domain.models import ExportResolutionMode
@@ -26,7 +26,7 @@ _PILL_WIDEST = 640
 _JOB_WIDTH = 380
 #: The least room a cut text gets, enough for a count and a part of a name.
 _LEAST_TEXT = 160
-#: The most of the strip's width the pill takes before it moves onto the picture.
+#: The most of the header's middle the pill takes beside frame info before it moves onto the picture.
 _ROW_SHARE = 0.6
 
 #: Over the picture, clear of its top edge.
@@ -75,15 +75,15 @@ def _export_line(export: Any) -> str:
     return " · ".join(p for p in (size, paper) if p)
 
 
-def frame_info(level: int, config: Any, filename: str, res: str, recipe: List[str], position: str = "", proof: str = "") -> Tuple[str, str]:
-    """Left and right strip text for an info level: the frame on the left, its print recipe on the right.
-    The caller passes the brief recipe at Basic and the whole one at Full."""
-    if level == INFO_OFF or not filename:
+def frame_info(level: int, config: Any, res: str, recipe: List[str], proof: str = "") -> Tuple[str, str]:
+    """Left and right text for an info level: the scan on the left, its print recipe on the right. The
+    header itself names the frame. The caller passes the brief recipe at Basic and the whole one at Full."""
+    if level == INFO_OFF:
         return "", ""
     if level == INFO_BASIC:
-        return " · ".join(s for s in (filename, res) if s), " · ".join(recipe)
+        return res, " · ".join(recipe)
     meta = config.metadata
-    left = " · ".join(s for s in (position, filename, res, _film_line(meta), _camera_line(meta)) if s)
+    left = " · ".join(s for s in (res, _film_line(meta), _camera_line(meta)) if s)
     right = " · ".join(s for s in (*recipe, _export_line(config.export), tr("Proof: {value}", value=proof) if proof else "") if s)
     return left, right
 
@@ -297,9 +297,9 @@ def _on_screen(widget: QWidget) -> QRect:
 
 class CanvasHud(QWidget):
     """
-    Frame info in a strip above the canvas, on the canvas background, and messages and jobs in a
-    pill. The pill sits in the strip while it fits there, else it floats over the page below, so no
-    message changes the size of the picture. With Frame Info Off the strip hides.
+    The middle of the header above the canvas: frame info, and messages and jobs in a pill. The
+    pill floats over the page below while it does not fit here, so no message changes the size of
+    the picture.
     """
 
     abort_requested = pyqtSignal()
@@ -310,9 +310,9 @@ class CanvasHud(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(TOP_ROW_HEIGHT)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(THEME.space_xl, 0, THEME.space_xl, 0)
+        layout.setContentsMargins(THEME.space_lg, 0, THEME.space_lg, 0)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         layout.setSpacing(THEME.space_xl)
 
         self.lbl_left = _InfoLabel()
@@ -353,6 +353,10 @@ class CanvasHud(QWidget):
         self._progress_timer.timeout.connect(self.hide_progress)
         self.set_ground(THEME.bg_panel)
 
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        """None: the header's controls keep their room, and a message that finds too little floats."""
+        return QSize(0, 0)
+
     def set_pages(self, pages: QStackedWidget) -> None:
         """The pages below the strip; the pill floats over the one that shows."""
         self._pages = pages
@@ -361,8 +365,7 @@ class CanvasHud(QWidget):
         self._place_pill()
 
     def set_ground(self, ground: str) -> None:
-        """The canvas background, which the strip fills with and its text reads against."""
-        self._ground = ground
+        """The canvas background, which the header fills with and this text reads against."""
         qss = f"color: {ink_on(THEME.text_secondary, ground)}; font-size: {THEME.font_size_base}px; background: transparent;"
         for label in (self.lbl_left, self.lbl_right):
             label.setStyleSheet(qss)
@@ -371,10 +374,8 @@ class CanvasHud(QWidget):
     def progress_visible(self) -> bool:
         return self.pill.total > 0
 
-    def update_info(self, left: str, right: str, name: str = "") -> None:
-        """*name*, the part of *left* that names the frame, stands out."""
+    def update_info(self, left: str, right: str) -> None:
         self._info = (left, right)
-        self.lbl_left.strong = re.compile(re.escape(name)) if name else None
         self._sync()
 
     def set_advisory(self, text: str) -> None:
@@ -383,21 +384,20 @@ class CanvasHud(QWidget):
         self._sync()
 
     def set_busy(self, text: str) -> None:
-        """What goes on until it is set to "". It shows in the strip while no message does, and never over the photo."""
+        """What goes on until it is set to "". It shows while no message does, and never over the photo without a button or a job."""
         if text != self._busy:
             self._busy = text
             self._sync()
 
     def set_zoom_note(self, note: str) -> None:
-        """Qualifier for what the canvas shows at this zoom. With no strip to hold it, it passes as a message."""
-        new, self._zoom_note = note and note != self._zoom_note, note
-        if new and self.isHidden() and not self._text:
-            self.showMessage(note)
+        """Qualifier for what the canvas shows at this zoom."""
+        self._zoom_note = note
         self._sync()
 
     def showMessage(self, text: str, timeout: int = 0, kind: str = "info") -> None:
         """kind: "info" | "warning" | "error". A negative timeout keeps the message until
-        clear_message, and it comes back after one that passes; an empty text ends one that passes."""
+        clear_message, and it comes back after one that passes; an empty text ends one that passes.
+        Without room in the header a message moves onto the photo."""
         self._message_timer.stop()
         if timeout < 0:
             self._standing = (text, kind)
@@ -472,7 +472,7 @@ class CanvasHud(QWidget):
         """What the pill says, and its color."""
         if self._text:
             return self._text, _MESSAGE_COLORS.get(self._kind, THEME.text_primary)
-        if self._busy and not self.isHidden():
+        if self._busy:
             return self._busy, THEME.text_primary
         if self._advisory:
             return self._advisory, THEME.warn_amber
@@ -484,7 +484,6 @@ class CanvasHud(QWidget):
         self.lbl_left.setText(left)
         self.lbl_left.setToolTip(left)
         self.lbl_right.setText(" · ".join(s for s in (right, self._zoom_note) if s))
-        self.setVisible(bool(left or right))
         self.pill.set_text(*self._pill_text())
         self._place_pill()
         self.update()
@@ -499,8 +498,13 @@ class CanvasHud(QWidget):
             return
         # A message that passes shows whole. What stays until it is cleared may be cut: its tooltip has the rest.
         stays = not self._message_timer.isActive()
-        in_strip = not self.isHidden() and pill.fit(int(self.width() * _ROW_SHARE), elide=stays)
+        room = max(1, int(self.width() * _ROW_SHARE) if any(self._info) else self.width() - 2 * (THEME.space_lg + layout.spacing()))
+        in_strip = not self.isHidden() and pill.fit(room, elide=stays)
         host = self if in_strip else page
+        if not in_strip and self._busy and not self._text and not pill.total and not self._pill_buttons_shown():
+            pill.hide()
+            self._share_room()
+            return
         if pill.parentWidget() is not host:
             layout.removeWidget(pill)
             pill.setParent(host)
@@ -515,12 +519,21 @@ class CanvasHud(QWidget):
         pill.update()
         self._share_room()
 
+    def _pill_buttons_shown(self) -> bool:
+        return not (self.abort_button.isHidden() and self.undo_button.isHidden())
+
+    def event(self, a0) -> bool:
+        done = super().event(a0)
+        if a0 is not None and a0.type() in (QEvent.Type.ShowToParent, QEvent.Type.HideToParent):
+            self._place_pill()
+        return done
+
     def _share_room(self) -> None:
         """Half the room for each side's text, or more for the longer one while the other has some to spare."""
         layout = self.layout()
         assert isinstance(layout, QHBoxLayout)
         taken = self.pill.width() + layout.spacing() if self.pill.parentWidget() is self and not self.pill.isHidden() else 0
-        room = self.width() - 2 * THEME.space_xl - layout.spacing() - taken
+        room = self.width() - 2 * THEME.space_lg - layout.spacing() - taken
         left, right = (label.sizeHint().width() for label in (self.lbl_left, self.lbl_right))
         if max(left, right) <= room // 2 or left + right > room:
             left = right = 1
@@ -539,6 +552,3 @@ class CanvasHud(QWidget):
     def resizeEvent(self, a0) -> None:  # noqa: N802
         super().resizeEvent(a0)
         self._place_pill()
-
-    def paintEvent(self, a0) -> None:
-        QPainter(self).fillRect(self.rect(), QColor(self._ground))

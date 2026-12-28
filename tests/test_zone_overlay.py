@@ -178,6 +178,7 @@ def test_esc_closes_the_zone_overlay_only_once_no_tool_is_armed():
 
     window = MagicMock()
     window.light_table_active.return_value = False
+    window.toolbar.roll_row_shown.return_value = False
     window.canvas.overlay.cancel_in_progress.return_value = False
     for tool, closes in ((ToolMode.NONE, True), (ToolMode.CROP_MANUAL, False)):
         ctrl = MagicMock()

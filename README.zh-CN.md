@@ -87,7 +87,7 @@ NegPy 能把胶片底片和反转片的扫描件转成成品照片。我写它�
 
 推荐从源码运行 NegPy：`main` 分支上一有修复就能马上用，而且系统不会对未签名的应用弹出警告。具体步骤见 [CONTRIBUTING.md](CONTRIBUTING.md#development-setup)：安装 `uv` 和 `rustup`，然后运行 `make install` 和 `make run`。
 
-也可以从[发布页面](https://github.com/marcinz606/NegPy/releases)下载对应系统的构建版本。有新版本时，⋯ 菜单上会出现一个圆点，在其帮助菜单中点击 **更新到 vX.Y.Z…** 即可安装。构建版本未经签名，首次运行时会出现警告。
+也可以从[发布页面](https://github.com/marcinz606/NegPy/releases)下载对应系统的构建版本。有新版本时，⋯ 菜单上会出现一个圆点，在其帮助菜单中点击 **更新到 vX.Y.Z…** 即可安装。在 Mac 上，请点击照片上方的绿色下载按钮。构建版本未经签名，首次运行时会出现警告。
 
 ### Linux
 
