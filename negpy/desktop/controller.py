@@ -2090,7 +2090,8 @@ class AppController(QObject):
         self._user_add_after_discovery = request.user_add
         self._select_after_discovery = request.select_path
         self._active_discovery_keys = frozenset(_capture_import_key(path) for path in request.paths)
-        self.set_status(tr("Scanning for assets…"))
+        if not request.hot_folder:
+            self.set_status(tr("Scanning for assets…"))
         stitches, merges = restore_maps(self.session.repo)
         # Saved groupings skip the raw read. A requested one wins unless it names the same pair: the saved record carries the hashes
         # that catch a changed file, and the by-hand flag.
@@ -2973,8 +2974,6 @@ class AppController(QObject):
         )
 
     def _on_discovery_progress(self, current: int, total: int, name: str) -> None:
-        self.set_status(tr("Hashing {current}/{total}: {name}", current=current, total=total, name=name))
-        self.status_progress_requested.emit(current, total)
         self.batch_progress.emit(current, total, name)
 
     def _mark_diptychs(self, assets: List[Dict]) -> None:

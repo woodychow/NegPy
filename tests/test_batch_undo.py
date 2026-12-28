@@ -46,11 +46,16 @@ def test_an_apply_to_several_frames_is_undone_in_one_step(tmp_path):
 def test_an_edit_after_the_batch_withdraws_its_undo(tmp_path):
     """Undoing then would take the later edit with it."""
     session, _repo = _session(tmp_path)
+    forgotten = MagicMock()
+    session.batch_forgotten.connect(forgotten)
     session.sync_selected_settings(rows_for_fields(("density",)), scope="selection")
+    forgotten.assert_not_called()
 
-    session.update_config(replace(session.state.config, exposure=replace(session.state.config.exposure, grade=90.0)), persist=True)
+    for grade in (90.0, 95.0):
+        session.update_config(replace(session.state.config, exposure=replace(session.state.config.exposure, grade=grade)), persist=True)
 
     assert session.last_batch is None
+    forgotten.assert_called_once_with()
 
 
 def test_a_batch_inside_a_batch_is_one_undo(tmp_path):

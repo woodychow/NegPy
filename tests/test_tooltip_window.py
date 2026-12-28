@@ -11,6 +11,7 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QMenu, QPushButton, QTableWidget, QWidget
 
 from negpy.desktop.main import AppEventFilter
+from negpy.desktop.view.canvas.hud import MessagePill
 from negpy.desktop.view.shortcut_registry import tooltip_with_shortcut
 from negpy.desktop.view.styles.templates import StatusStrip, wrap_tooltip
 from negpy.desktop.view.styles.theme import THEME
@@ -550,6 +551,18 @@ def test_the_text_is_drawn_in_the_theme_color(qapp):
     image = tooltip._draw(Tip(body="Words"), 1.0).toImage()
     brightest = max(QColor(image.pixel(x, y)).lightness() for x in range(image.width()) for y in range(image.height()))
     assert brightest > 180
+
+
+def test_a_cut_message_above_the_photo_is_shown_as_written(tips, window):
+    pill = add(window, MessagePill())
+    message = "Could not read Paris: roll three, frame 12.tif"
+    pill.set_text(message, THEME.text_primary)
+    pill.fit(200, elide=True)
+    pill.show()
+    QApplication.processEvents()
+    assert "…" in pill.message.text()
+    rest_on(pill.message)
+    assert shown(tips) == Tip("", message)
 
 
 def test_a_file_name_with_a_colon_is_shown_as_written(tips, window):

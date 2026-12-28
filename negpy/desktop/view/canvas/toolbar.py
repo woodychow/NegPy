@@ -69,6 +69,7 @@ CANVAS_COLORS = [
     (THEME.canvas_bg_mid_grey, (0.435, 0.435, 0.435), tr("Mid Gray")),
     (THEME.canvas_bg_white, (0.91, 0.91, 0.91), tr("White")),
     (THEME.canvas_bg_light_grey, (0.667, 0.667, 0.667), tr("Light Gray")),
+    (THEME.canvas_bg_charcoal, (0.094, 0.094, 0.106), tr("Charcoal")),
 ]
 
 

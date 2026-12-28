@@ -102,3 +102,33 @@ def test_overlay_comes_back_above_layers_raised_while_it_was_hidden(overlay, hos
 
     centre = overlay.load_btn.mapTo(host, overlay.load_btn.rect().center())
     assert host.childAt(centre) is overlay.load_btn
+
+
+def test_the_drop_hint_reads_on_every_canvas_background(overlay):
+    from PyQt6.QtGui import QPalette
+
+    from negpy.desktop.view.canvas.toolbar import CANVAS_COLORS
+    from negpy.desktop.view.styles.templates import contrast
+
+    for color, _rgb, _name in CANVAS_COLORS:
+        overlay.set_ground(color)
+        overlay.drop_hint.ensurePolished()
+        assert contrast(overlay.drop_hint.palette().color(QPalette.ColorRole.WindowText).name(), color) >= 4.5
+
+
+def test_only_a_slow_load_says_so(host, monkeypatch):
+    from PyQt6.QtTest import QTest
+
+    from negpy.desktop.view.widgets.loading_overlay import LoadingOverlay
+
+    monkeypatch.setattr(LoadingOverlay, "SLOW_MS", 20)
+    scrim, said = LoadingOverlay(host), []
+    scrim.slow.connect(lambda: said.append(True))
+    scrim.start()
+    scrim.stop()
+    QTest.qWait(60)
+    assert not said
+    scrim.start()
+    QTest.qWait(60)
+    assert said == [True]
+    scrim.stop()

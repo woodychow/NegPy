@@ -226,7 +226,7 @@ class ImageCanvas(QWidget):
         self.overlay.local_vertex_deleted.connect(self.local_vertex_deleted.emit)
         self.overlay.zoom_toggle_requested.connect(self.toggle_zoom_at)
 
-        # The window docks the strip above the canvas; parented here only until then.
+        # The window puts the strip above the canvas; parented here only until then.
         self.hud = CanvasHud(self)
         self.navigator = CanvasNavigator(self)
         self.navigator.center_requested.connect(self.center_on)
@@ -458,7 +458,7 @@ class ImageCanvas(QWidget):
 
     def set_background_color(self, r: float, g: float, b: float) -> None:
         """Update canvas background color (0–1 linear values)."""
-        hex_color = "#{:02x}{:02x}{:02x}".format(int(r * 255), int(g * 255), int(b * 255))
+        hex_color = "#{:02x}{:02x}{:02x}".format(round(r * 255), round(g * 255), round(b * 255))
         self._bg_color = QColor(hex_color)
         self.gpu_widget.set_background_color(r, g, b)
         self.update()

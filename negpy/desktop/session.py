@@ -39,6 +39,7 @@ from negpy.desktop.sticky import (
     sticky_snapshot,
 )
 from negpy.desktop.view.canvas.crop_guides import CropGuide
+from negpy.desktop.view.styles.theme import THEME
 from negpy.domain.models import PROOF_INTENT_LABELS, ExportPreset, ProofIntent, WorkspaceConfig
 from negpy.features.exposure.models import apply_targets
 from negpy.desktop.proof_session import ProofSession
@@ -126,6 +127,9 @@ PRINT_ONLY_TOOLS = frozenset(
         ToolMode.ZONE_PLACE,
     }
 )
+# The last canvas background that versions before Charcoal have.
+_LAST_OLD_BG = 4
+
 # Esc puts back what these changed since they opened: each adjusts one thing as often as it likes.
 REVERTIBLE_TOOLS = frozenset({ToolMode.CROP_MANUAL, ToolMode.ANALYSIS_DRAW})
 RETOUCH_TOOLS = frozenset({ToolMode.DUST_PICK, ToolMode.SCRATCH_PICK, ToolMode.SCRATCH_LINE, ToolMode.CLONE})
@@ -279,8 +283,8 @@ class AppState:
     # High Quality / Full Resoluiton Preview Toggle
     hq_preview: bool = False
 
-    # Canvas background color swatch index (0=Black, 1=Dark Gray, 2=Mid Gray, 3=White, 4=Light Gray)
-    canvas_bg_index: int = 2
+    # Canvas background color swatch index (0=Black, 1=Dark Gray, 2=Mid Gray, 3=White, 4=Light Gray, 5=Charcoal)
+    canvas_bg_index: int = field(default_factory=lambda: THEME.canvas_bg_default)
     # A thin line around the photo on the canvas
     canvas_outline: bool = False
     # The scroll bar under the Film Strip; the wheel and a trackpad scroll the strip without it
@@ -1112,7 +1116,8 @@ class DesktopSessionManager(QObject):
     film_strip_scrollbar_changed = pyqtSignal(bool)
     settings_synced = pyqtSignal(str)  # Bulk "Apply to selected" done — carries a status message
     frames_edited_offscreen = pyqtSignal(list)  # hashes whose saved edits changed without a render
-    batch_recorded = pyqtSignal()  # a change to several frames that undo_last_batch can take back
+    batch_recorded = pyqtSignal(str)  # the name of a change to several frames that undo_last_batch can take back
+    batch_forgotten = pyqtSignal()  # it no longer can
     file_selected = pyqtSignal(str)  # Emits file path when active file changes
     session_emptied = pyqtSignal()  # Last file removed — the viewer must blank the stale frame
     _pending_brush_before: Optional[Tuple[Optional[str], WorkspaceConfig]] = None
@@ -1170,6 +1175,8 @@ class DesktopSessionManager(QObject):
             self.state.hq_preview = APP_CONFIG.force_hq_preview
 
         saved_bg = self.repo.get_global_setting("canvas_bg_index")
+        if saved_bg is None:
+            saved_bg = self.repo.get_global_setting("canvas_bg_later")
         if saved_bg is not None:
             self.state.canvas_bg_index = int(saved_bg)
         self.state.canvas_outline = bool(self.repo.get_global_setting("canvas_outline", False))
@@ -1370,7 +1377,11 @@ class DesktopSessionManager(QObject):
         """Updates and persists the canvas background color index."""
         if self.state.canvas_bg_index != index:
             self.state.canvas_bg_index = index
-            self.repo.save_global_setting("canvas_bg_index", index)
+            # The default is saved as no choice, so it follows the color scheme. Older versions do not
+            # start with an index they do not have, so a later color has its own key.
+            chosen = None if index == THEME.canvas_bg_default else index
+            later = chosen is not None and chosen > _LAST_OLD_BG
+            self.repo.save_global_settings({"canvas_bg_index": None if later else chosen, "canvas_bg_later": chosen if later else None})
             self.canvas_bg_changed.emit()
 
     def set_canvas_outline(self, enabled: bool) -> None:
@@ -2439,7 +2450,7 @@ class DesktopSessionManager(QObject):
                 self._pending_brush_before = (self.state.current_file_hash, persisted_config)
         if persist and record_history and self._batch is None:
             # An edit after a batch: undoing the batch now would take this edit with it.
-            self.last_batch = None
+            self._forget_batch()
         history_requested = record_history
         before = self.state.config
         if self._preview_history is not None:
@@ -2546,13 +2557,19 @@ class DesktopSessionManager(QObject):
             relocked = any(rolls.card_locks_snapshot(self.repo, r, list(held)) != held for r, held in batch.locks.items())
             if batch.frames or moved or batch.roll_undo or relocked:
                 self.last_batch = batch
-                self.batch_recorded.emit()
+                self.batch_recorded.emit(batch.label)
+
+    def _forget_batch(self) -> Optional[FrameBatch]:
+        batch, self.last_batch = self.last_batch, None
+        if batch is not None:
+            self.batch_forgotten.emit()
+        return batch
 
     def undo_last_batch(self) -> tuple[int, int]:
         """Puts back every setting the last batch changed, and the roll's values it pushed. A setting
         changed again after the batch keeps that value; every other setting stays as it is now. Each
         frame also gets an ordinary history step. Returns how many frames moved or got a lock back, and how many kept a later change."""
-        batch, self.last_batch = self.last_batch, None
+        batch = self._forget_batch()
         if batch is None:
             return 0, 0
         current = self.state.current_file_hash

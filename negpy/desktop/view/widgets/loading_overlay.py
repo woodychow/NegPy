@@ -1,4 +1,4 @@
-from PyQt6.QtCore import QEvent, QObject, Qt, QTimer
+from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QWidget
 
 from negpy.desktop.view.styles.theme import THEME
@@ -9,6 +9,10 @@ class LoadingOverlay(QWidget):
     Translucent scrim over the canvas while a file loads. Keeps the previous frame visible
     (dimmed) instead of blanking the canvas; the canvas strip carries the words.
     """
+
+    slow = pyqtSignal()  # the load takes long enough to say so in words
+    stopped = pyqtSignal()
+    SLOW_MS = 500
 
     # Backstop so the scrim can never get stuck if no render/error arrives.
     MAX_VISIBLE_MS = 8000
@@ -26,6 +30,9 @@ class LoadingOverlay(QWidget):
         self._timeout = QTimer(self)
         self._timeout.setSingleShot(True)
         self._timeout.timeout.connect(self.stop)
+        self._slow = QTimer(self)
+        self._slow.setSingleShot(True)
+        self._slow.timeout.connect(self.slow)
 
         self.hide()
 
@@ -39,7 +46,10 @@ class LoadingOverlay(QWidget):
         self.show()
         self.raise_()
         self._timeout.start(self.MAX_VISIBLE_MS)
+        self._slow.start(self.SLOW_MS)
 
     def stop(self) -> None:
         self._timeout.stop()
+        self._slow.stop()
         self.hide()
+        self.stopped.emit()

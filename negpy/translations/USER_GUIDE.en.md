@@ -30,7 +30,7 @@ For the math behind each step, read [PIPELINE.md](PIPELINE.md).
 *   **Film Strip** (bottom): the open frames in one row. Drag the toolbar's top edge to resize it; `Ctrl+[` folds it away.
 *   **Toolbar** (under the canvas): **Photo** holds navigation, zoom, rotate, **Tools** (crop, pickers, masks, retouching), undo, the **Print** menu (Before / After and the peeks), **Roll Average**, **Export** and **Overlays**. **Export** does what the Export panel's button does, and its chevron picks the frames. **Roll** holds the Film Strip's import, filter, sort and roll actions. The **⋯** menu holds every action, **Preferences…** included.
 *   **Controls** (right): the tabs **Library**, **Roll**, **Frame**, **Metadata**, **Export** and **Scan**. Only Roll and Frame change the picture. Drag the panel by its top edge to float it.
-*   **Frame Info** (`I`): the strip above the canvas. It shows the file name, film and size on the left, the print recipe on the right, and messages in the middle. A running job fills the bar along its top edge, one segment per frame for a short batch; **Abort** stops it.
+*   **Frame Info** (`I`): the line above the canvas. It shows the file name, film and size on the left and the print recipe on the right. Messages show in a small box in its middle, or over the picture when they are long or Frame Info is off. A running job fills the bottom edge of that box, one segment per frame for a short batch; **Abort** stops it.
 
 **Shift+H** hides the panels, and **Reset Panel Layout** (Preferences → Interface, or `Ctrl+Shift+L`) restores them. With nothing open, the canvas offers **Load Scans…** and **Take the Tour**.
 
@@ -70,7 +70,7 @@ Each card on the **Roll** and **Metadata** tabs has the choice **Frame** | **Rol
 *   To make frames follow the roll again on a Roll tab card, copy it from a frame that follows the roll, then paste it onto them.
 *   A card on a **Frame** tab holds this frame's own values. Its copy button, **Apply to Frames**, copies them once to the selection or the whole roll.
 
-Right-click a card header for **Copy Card Settings**, **Apply to Frames…** (on a Frame tab) and **Undo Change to Several Frames**. After an Apply, Paste, Reset or Roll push to several frames, the message strip above the picture also offers **Undo**, which puts every frame back at once. It works until your next edit. A setting that changed again after the push keeps its new value. On frames that are not one roll, **Roll** is gray until you save them as a roll.
+Right-click a card header for **Copy Card Settings**, **Apply to Frames…** (on a Frame tab) and **Undo Change to Several Frames**. After an Apply, Paste, Reset or Roll push to several frames, the message above the picture also offers **Undo**, which puts every frame back at once. It works until your next edit. A setting that changed again after the push keeps its new value. On frames that are not one roll, **Roll** is gray until you save them as a roll.
 
 ### What carries to the next frame
 
@@ -976,7 +976,7 @@ Shows the whole strip, to place and pick the frames before the scan. Click a fra
 
 ### Canvas & Film Strip
 
-*   **Canvas background**: from black to white. Mid gray is best for judging a print. The strips above and below the photo take the same color.
+*   **Canvas background**: from black to white, for all that surrounds the photo and for the Light Table. The default goes with the color scheme: **Charcoal** with Dark, **Mid Gray** with Gray. Mid gray is best for judging a print.
 *   **Photo Outline**: draws a thin line around the photo on the canvas. Off is the default.
 *   **Film Strip Scroll Bar**: shows the scroll bar under the Film Strip. On is the default. Off, scroll the strip with the wheel or a trackpad. Right-click the strip for the same toggle.
 *   **Sticky Zoom**: keeps the zoom when you change frames. **Reverse Scroll Zoom**: scroll up zooms out.

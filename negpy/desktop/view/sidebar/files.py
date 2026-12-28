@@ -917,8 +917,9 @@ class _FilmGridView(ThumbnailGridView):
         self._reshape_timer.timeout.connect(self._invalidate_slim)
         self._zoom_angle = 0
         # Margins, not QSS padding, which would inset the scroll bar too; the film runs off the top and bottom.
-        self.setViewportMargins(THEME.space_2xl, 0, THEME.space_2xl, 0)
-        self.set_table_color(table_color(AppState.canvas_bg_index))
+        # The scroll bar's lane, always there, is most of the right margin.
+        self.setViewportMargins(THEME.space_2xl, 0, THEME.space_md, 0)
+        self.set_table_color(table_color(THEME.canvas_bg_default))
 
     def set_table_color(self, color: str) -> None:
         self._table_color = color
@@ -928,7 +929,18 @@ class _FilmGridView(ThumbnailGridView):
             self.setStyleSheet(qss)
 
     def _table_qss(self, color: str) -> str:
-        return f"QListView {{ background-color: {color}; border: none; border-radius: 0; }}"
+        ink = QColor(ink_on(THEME.text_secondary, color))
+        rest, lit = (f"rgba({ink.red()}, {ink.green()}, {ink.blue()}, {alpha})" for alpha in (36, 110))
+        return (
+            f"QListView {{ background-color: {color}; border: none; border-radius: 0px; }}"
+            f"QScrollBar {{ background: {color}; }}"
+            "QScrollBar:horizontal { height: 8px; }"
+            f"QScrollBar::handle {{ background: {rest}; border-radius: 2px; }}"
+            f"QScrollBar::handle:horizontal {{ margin: 2px {THEME.space_lg}px; }}"
+            f"QScrollBar::handle:vertical {{ margin: {THEME.space_lg}px 3px; }}"
+            f"QScrollBar::handle:hover, QScrollBar::handle:pressed {{ background: {lit}; }}"
+            "QScrollBar::handle:disabled, QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }"
+        )
 
     def set_film(self, geometry: FilmGeometry) -> None:
         """Lays the cells out again for a new film."""
@@ -1401,13 +1413,6 @@ class _FilmStripView(_FilmGridView):
         # Never as needed: the viewport height sizes the frames, so it must not change as the row grows.
         policy = Qt.ScrollBarPolicy.ScrollBarAlwaysOn if shown else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         self.setHorizontalScrollBarPolicy(policy)
-
-    def _table_qss(self, color: str) -> str:
-        return (
-            super()._table_qss(color)
-            + f"QScrollBar:horizontal {{ background: {color}; }}"
-            + "QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: none; }"
-        )
 
     def slim_cell(self, index: QModelIndex) -> QSize:
         height, border = self.viewport().height(), _FilmDelegate._BORDER

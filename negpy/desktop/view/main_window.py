@@ -36,12 +36,13 @@ from negpy.desktop.view.sidebar.custom_routing_dialog import CustomRoutingDialog
 from negpy.desktop.view.sidebar.right_panel import RightPanel
 from negpy.desktop.view.sidebar.files import FileBrowser, table_color
 from negpy.desktop.view.update_notice import UpdateNotice
-from negpy.desktop.view.styles.templates import choice_label, hint_label, labeled_action
+from negpy.desktop.view.styles.templates import choice_label, hint_label, ink_on, labeled_action
 from negpy.desktop.view.styles.theme import THEME
 from negpy.desktop.view.widgets.collapsible import fit_pane
 from negpy.desktop.view.widgets.command_palette import CommandPalette
 from negpy.desktop.view.widgets.loading_overlay import LoadingOverlay
 from negpy.desktop.view.widgets.pinnable_dock import PinnableDockWidget
+from negpy.desktop.view.widgets.strip_splitter import StripSplitter
 from negpy.domain.models import AspectRatio
 from negpy.infrastructure.gpu.resources import GPUTexture
 from negpy.kernel.image.logic import float_to_uint8
@@ -114,13 +115,19 @@ class _EmptyStateOverlay(QWidget):
         )
         self.load_btn.clicked.connect(self._show_load_menu)
         layout.addWidget(self.load_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
-        drop_hint = hint_label(tr("Or drop pictures or a folder onto the window"))
-        drop_hint.setWordWrap(False)
-        layout.addWidget(drop_hint, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self.drop_hint = hint_label(tr("Or drop pictures or a folder onto the window"))
+        self.drop_hint.setWordWrap(False)
+        layout.addWidget(self.drop_hint, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         self.tour_btn = labeled_action("", tr("Take the Tour"), tr("A short guided walk through the panels"))
         self.tour_btn.clicked.connect(self.tour_requested)
         layout.addWidget(self.tour_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+    def set_ground(self, ground: str) -> None:
+        """The canvas background, which the hint lies on."""
+        self.drop_hint.setStyleSheet(
+            f"color: {ink_on(THEME.text_secondary, ground)}; font-size: {THEME.font_size_small}px; background: transparent;"
+        )
 
     def _show_load_menu(self) -> None:
         menu = QMenu(self)
@@ -383,6 +390,7 @@ class MainWindow(QMainWindow):
         column.setSpacing(0)
         column.addWidget(self.canvas.hud)
         column.addWidget(self.central_stack, 1)
+        self.canvas.hud.set_pages(self.central_stack)
         self.central_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.central_splitter.setHandleWidth(1)
         self.central_splitter.addWidget(self.reference_pane)
@@ -398,8 +406,7 @@ class MainWindow(QMainWindow):
         pane_layout.setSpacing(0)
         pane_layout.addWidget(self.toolbar)
         pane_layout.addWidget(self.file_browser, 1)
-        self.strip_splitter = QSplitter(Qt.Orientation.Vertical)
-        self.strip_splitter.setObjectName("strip_splitter")
+        self.strip_splitter = StripSplitter()
         self._strip_handle_width = self.strip_splitter.handleWidth()
         self._sync_canvas_ground()
         self.strip_splitter.addWidget(self.central_splitter)
@@ -554,11 +561,11 @@ class MainWindow(QMainWindow):
         fit_pane(self.strip_splitter, 1, expanded, self._strip_open_height, self.toolbar.sizeHint().height(), _CANVAS_MIN_HEIGHT)
 
     def _sync_canvas_ground(self) -> None:
-        """The info strip, the Film Strip's handle and the toolbar take the canvas background, so no edge shows between them."""
+        """All that surrounds the photo takes the canvas background, so it is one surface."""
         color = table_color(self.state.canvas_bg_index)
-        self.strip_splitter.setStyleSheet(f"QSplitter#strip_splitter::handle {{ background: {color}; }}")
-        for part in (self.canvas.hud, self.file_browser, self.toolbar):
+        for part in (self.canvas.hud, self.empty_state, self.strip_splitter, self.toolbar, self.file_browser):
             part.set_ground(color)
+        self.reference_pane.update()  # it reads the color when it paints
 
     def _on_strip_splitter_moved(self, *_args) -> None:
         if not self.film_strip_expanded():
@@ -786,6 +793,8 @@ class MainWindow(QMainWindow):
         self.controller.film_moved.connect(self._place_film)
         self.controller.preview_loaded.connect(self._refresh_image_info)
         self.controller.loading_started.connect(self._on_loading_started)
+        self.loading_overlay.slow.connect(lambda: self.canvas.hud.set_busy(_LOADING_MESSAGE))
+        self.loading_overlay.stopped.connect(lambda: self.canvas.hud.set_busy(""))
         self.controller.gpu_textures_released.connect(self.canvas.release_gpu_texture)
         self.controller.image_updated.connect(self._stop_loading)
         # The recipe shows the metered values, which settle with each render.
@@ -875,6 +884,7 @@ class MainWindow(QMainWindow):
 
         self.controller.status_message_requested.connect(self.canvas.hud.showMessage)
         self.controller.session.batch_recorded.connect(self.canvas.hud.offer_undo)
+        self.controller.session.batch_forgotten.connect(self.canvas.hud.withdraw_undo)
         self.canvas.hud.undo_requested.connect(self.controller.undo_last_batch)
         self.controller.status_progress_requested.connect(self.canvas.hud.set_progress)
         # Parented to the window, so Qt drops the app-wide filter when the window goes.
@@ -900,7 +910,7 @@ class MainWindow(QMainWindow):
 
     def _on_batch_started(self, title: str, abortable: bool) -> None:
         """Hot Folder polls every 2 s, so its per-frame import batches (the only
-        non-abortable ones) keep their bar but post no message on every capture.
+        non-abortable ones) post no message on every capture, and only several files at once show a bar.
         Suppression keys off which sequence owns this batch (`hot_folder_sequence_active`),
         not the toggle: a manual Add Files while Hot Folder is on still reports."""
         self._batch_title = title
@@ -910,7 +920,8 @@ class MainWindow(QMainWindow):
             self._show_batch_message(tr("{title}…", title=title))
 
     def _on_batch_progress(self, current: int, total: int, name: str) -> None:
-        self.canvas.hud.set_progress(current, total)
+        if total > 1 or not self._batch_quiet:
+            self.canvas.hud.set_progress(current, total)
         if not self._batch_quiet:
             self._show_batch_message(
                 tr("{title}: {name} ({current}/{total})", title=self._batch_title, name=name, current=current, total=total)
@@ -941,16 +952,12 @@ class MainWindow(QMainWindow):
             self.controller.set_status(tr("Could not write {path}", path=path), 4000, kind="error")
 
     def _on_loading_started(self) -> None:
-        """Keep the previous frame visible (dimmed) instead of blanking. The note goes in the strip
-        only while it is up: popping the strip for each load would resize the canvas every frame."""
+        """Keep the previous frame visible (dimmed) instead of blanking."""
         self.empty_state.setVisible(False)
         self.loading_overlay.start()
-        if not self.canvas.hud.isHidden():
-            self.canvas.hud.showMessage(_LOADING_MESSAGE, LoadingOverlay.MAX_VISIBLE_MS)
 
     def _stop_loading(self, *_args) -> None:
         self.loading_overlay.stop()
-        self.canvas.hud.clear_message(_LOADING_MESSAGE)
 
     def _on_load_failed(self) -> None:
         self._stop_loading()

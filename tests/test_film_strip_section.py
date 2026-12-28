@@ -3,15 +3,19 @@ from unittest.mock import MagicMock
 
 import pytest
 from PyQt6.QtCore import QSize, Qt
-from PyQt6.QtWidgets import QSplitter, QVBoxLayout, QWidget
+from PyQt6.QtGui import QColor
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QVBoxLayout, QWidget
 
 from negpy.desktop.view import main_window
 from negpy.desktop.view.main_window import MainWindow
+from negpy.desktop.view.styles.theme import THEME
+from negpy.desktop.view.widgets.strip_splitter import StripSplitter
 
 
 @pytest.fixture
 def win(qapp):
-    splitter = QSplitter(Qt.Orientation.Vertical)
+    splitter = StripSplitter()
     pane = QWidget()
     strip = QWidget()
     strip.light_table_view = QWidget()
@@ -62,16 +66,62 @@ def test_a_collapsed_strip_is_its_toolbar_and_the_canvas_takes_the_rest(win, qap
     assert not win.file_browser.isHidden()
 
 
+def _shown(handle):
+    return handle.grab(handle.contentsRect()).toImage()
+
+
 def test_everything_around_the_photo_takes_the_canvas_background(win):
     from negpy.desktop.view.canvas.toolbar import CANVAS_COLORS
 
-    win.file_browser.set_ground = MagicMock()
-    MainWindow._sync_canvas_ground(win)
+    win.empty_state, win.file_browser.set_ground, win.reference_pane = MagicMock(), MagicMock(), MagicMock()
+    for index, (color, _rgb, _name) in enumerate(CANVAS_COLORS):
+        win.state.canvas_bg_index = index
+        MainWindow._sync_canvas_ground(win)
+        for part in (win.canvas.hud, win.empty_state, win.toolbar, win.file_browser):
+            part.set_ground.assert_called_with(color)
+        assert win.strip_splitter.ground == color
+        assert win.reference_pane.update.call_count == index + 1, "it paints the color, and nothing else repaints it"
+        assert _shown(win.strip_splitter.handle(1)).pixelColor(1, 0).name() == QColor(color).name()
 
-    ground = CANVAS_COLORS[0][0]
-    assert f"background: {ground}" in win.strip_splitter.styleSheet()
-    for part in (win.canvas.hud, win.file_browser, win.toolbar):
-        part.set_ground.assert_called_once_with(ground)
+
+def test_the_drag_line_is_faint_stops_short_of_both_ends_and_brightens_in_the_hand(win):
+    splitter = win.strip_splitter
+    for color in (THEME.canvas_bg_charcoal, THEME.canvas_bg_white):
+        splitter.set_ground(color)
+        handle = splitter.handle(1)
+
+        def line() -> list[int]:
+            """How far each pixel of the middle row is from the background."""
+            image = _shown(handle)
+            y = image.height() // 2
+            return [abs(image.pixelColor(x, y).green() - QColor(color).green()) for x in range(image.width())]
+
+        rest = line()
+        assert rest[0] == rest[8] == rest[-1] == rest[-9] == 0
+        assert 0 < rest[len(rest) // 2] < 20
+        QTest.mousePress(handle, Qt.MouseButton.LeftButton)
+        held = line()
+        QTest.mouseRelease(handle, Qt.MouseButton.LeftButton)
+        handle.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, True)
+        assert line() == held, "it brightens under the mouse too"
+        handle.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
+        assert held[len(held) // 2] > 2 * rest[len(rest) // 2]
+
+
+def test_the_drag_line_is_easy_to_grab_and_gone_with_the_strip(win, qapp):
+    splitter = win.strip_splitter
+    handle = splitter.handle(1)
+    assert handle.height() >= splitter.handleWidth() + THEME.space_md
+    assert handle.y() == splitter.sizes()[0], "a photo zoomed in keeps the clicks at its lower edge"
+    below = handle.y() + splitter.handleWidth() + THEME.space_md - 1
+    assert splitter.childAt(200, handle.y()) is splitter.childAt(200, below) is handle
+    assert splitter.childAt(200, handle.y() - 1) is not handle
+    # The margin that widens the grab area shows what is below it.
+    assert handle.mask().boundingRect() == handle.contentsRect()
+
+    win.set_film_strip_expanded(False)
+    qapp.processEvents()
+    assert handle.contentsRect().isEmpty() and handle.height() == 0
 
 
 def test_only_an_open_strip_saves_its_height(win):

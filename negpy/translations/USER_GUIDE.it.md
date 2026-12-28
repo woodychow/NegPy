@@ -30,7 +30,7 @@ Per la matematica dietro ogni passaggio, leggi [PIPELINE.md](PIPELINE.md).
 *   **Striscia pellicola** (in basso): i fotogrammi aperti in una riga. Trascina il bordo superiore della barra degli strumenti per ridimensionarla; `Ctrl+[` la ripiega.
 *   **Barra degli strumenti** (sotto l'area di lavoro): **Foto** contiene navigazione, zoom, rotazione, **Strumenti** (ritaglio, prelievi, maschere, ritocco), annulla, il menu **Stampa** (Prima / Dopo e le sbirciate), **Media del rullino**, **Esporta** e **Sovrapposizioni**. **Esporta** fa ciò che fa il pulsante del pannello Esporta, e la sua freccia sceglie i fotogrammi. **Rullino** contiene importazione, filtro, ordinamento e azioni del rullino della Striscia pellicola. Il menu **⋯** contiene tutte le azioni, comprese le **Preferenze…**.
 *   **Controlli** (a destra): le schede **Libreria**, **Rullino**, **Fotogramma**, **Metadati**, **Esporta** e **Scansione**. Solo Rullino e Fotogramma cambiano l'immagine. Trascina il pannello dal bordo superiore per renderlo mobile.
-*   **Info fotogramma** (`I`): la striscia sopra l'area di lavoro. Mostra a sinistra nome file, pellicola e dimensioni, a destra la ricetta di stampa e al centro i messaggi. Un'operazione in corso riempie la barra lungo il bordo superiore, un segmento per fotogramma per un lotto breve; **Interrompi** la ferma.
+*   **Info fotogramma** (`I`): la riga sopra l'area di lavoro. Mostra a sinistra nome file, pellicola e dimensioni e a destra la ricetta di stampa. I messaggi appaiono in un piccolo riquadro al centro, o sopra l'immagine quando sono lunghi o Info fotogramma è disattivato. Un'operazione in corso riempie il bordo inferiore del riquadro, un segmento per fotogramma per un lotto breve; **Interrompi** la ferma.
 
 **Maiusc+H** nasconde i pannelli, e **Reimposta la disposizione dei pannelli** (Preferenze → Interfaccia, oppure `Ctrl+Maiusc+L`) li ripristina. Quando non è aperto nulla, l'area di lavoro offre **Carica scansioni…** e **Fai la visita guidata**.
 
@@ -71,7 +71,7 @@ Ogni riquadro delle schede **Rullino** e **Metadati** ha nell'intestazione la sc
 *   Perché i fotogrammi seguano di nuovo il rullino in un riquadro della scheda Rullino, copia il riquadro da un fotogramma che segue il rullino, poi incollalo su di essi.
 *   Un riquadro di una scheda **Fotogramma** contiene i valori propri di questo fotogramma. Il suo pulsante di copia, **Applica ai fotogrammi**, li copia una volta sulla selezione o sull'intero rullino.
 
-Fai clic destro sull'intestazione di un riquadro per **Copia le impostazioni del riquadro**, **Applica ai fotogrammi…** (in una scheda Fotogramma) e **Annulla la modifica a più fotogrammi**. Dopo un Applica, Incolla, Reimposta o un invio al rullino su più fotogrammi, la striscia dei messaggi sopra l'immagine offre anche **Annulla**, che riporta indietro tutti i fotogrammi insieme. Funziona fino alla tua modifica successiva. Un'impostazione cambiata di nuovo dopo l'invio mantiene il suo nuovo valore. Sui fotogrammi che non formano un unico rullino, **Rullino** è grigio finché non li salvi come rullino.
+Fai clic destro sull'intestazione di un riquadro per **Copia le impostazioni del riquadro**, **Applica ai fotogrammi…** (in una scheda Fotogramma) e **Annulla la modifica a più fotogrammi**. Dopo un Applica, Incolla, Reimposta o un invio al rullino su più fotogrammi, il messaggio sopra l'immagine offre anche **Annulla**, che riporta indietro tutti i fotogrammi insieme. Funziona fino alla tua modifica successiva. Un'impostazione cambiata di nuovo dopo l'invio mantiene il suo nuovo valore. Sui fotogrammi che non formano un unico rullino, **Rullino** è grigio finché non li salvi come rullino.
 
 ### Cosa passa al fotogramma successivo
 
@@ -976,7 +976,7 @@ Menu **⋯** → **Preferenze…** (`Ctrl+,`). Le modifiche si applicano subito;
 
 ### Area di lavoro e striscia pellicola
 
-*   **Sfondo dell'area di lavoro**: dal nero al bianco. Il grigio medio è il migliore per valutare una stampa. Le strisce sopra e sotto la foto prendono lo stesso colore.
+*   **Sfondo dell'area di lavoro**: dal nero al bianco, per tutto ciò che circonda la foto e per il Tavolo luminoso. Finché non ne scegli uno, è **Antracite** con lo schema di colori Scuro e **Grigio medio** con quello Grigio. Il grigio medio è il migliore per valutare una stampa.
 *   **Contorno della foto**: disegna una linea sottile attorno alla foto nell'area di lavoro. Inizialmente è disattivato.
 *   **Barra di scorrimento della Striscia pellicola**: mostra la barra sotto la Striscia pellicola. Inizialmente è attiva. Se è disattivata, scorri la striscia con la rotellina o il trackpad. Trovi la stessa opzione con un clic destro sulla striscia.
 *   **Zoom persistente**: mantiene lo zoom quando cambi fotogramma. **Zoom con rotellina invertito**: la rotellina in su riduce lo zoom.

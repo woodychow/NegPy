@@ -676,6 +676,31 @@ def test_the_film_strip_lies_on_the_canvas_background(browser, qapp):
     assert image.pixelColor(view.width() // 2, 1) == QColor(table_color(browser.session.state.canvas_bg_index))
 
 
+def test_a_scroll_bar_shows_a_handle_only_while_frames_run_off_the_view(browser, qapp):
+    from negpy.desktop.view.sidebar.files import table_color
+
+    view = browser.list_view
+    bar = view.horizontalScrollBar()
+
+    def colors() -> set[str]:
+        image = bar.grab().toImage()
+        # Clear of the arrows at the ends, which the app's own stylesheet takes away.
+        inset = 30
+        return {image.pixelColor(x, image.height() // 2).name() for x in range(inset, image.width() - inset)}
+
+    browser.resize(6000, 300)
+    browser.show()
+    qapp.processEvents()
+    table = QColor(table_color(browser.session.state.canvas_bg_index)).name()
+    assert bar.maximum() == 0 and colors() == {table}
+
+    browser.resize(300, 300)
+    qapp.processEvents()
+    assert bar.maximum() > 0 and len(colors()) > 1
+    # At rest the handle stays quiet beside the photos.
+    assert max(abs(QColor(c).lightness() - QColor(table).lightness()) for c in colors()) < 60
+
+
 def test_the_scroll_bars_sit_on_the_edge_and_the_film_runs_off_the_other_edges(browser, qapp):
     browser.resize(300, 260)
     browser.show()
@@ -693,7 +718,7 @@ def test_the_scroll_bars_sit_on_the_edge_and_the_film_runs_off_the_other_edges(b
     table_bar = table.verticalScrollBar()
     table_vp = table.viewport().geometry()
     assert table_bar.mapTo(table, table_bar.rect().topRight()).x() == table.width() - 1
-    assert table_bar.mapTo(table, table_bar.rect().topLeft()).x() - table_vp.right() > THEME.space_2xl
+    assert table_bar.mapTo(table, table_bar.rect().topLeft()).x() - table_vp.right() > THEME.space_md
     assert (table_vp.top(), table_vp.bottom()) == (0, table.height() - 1)
 
 

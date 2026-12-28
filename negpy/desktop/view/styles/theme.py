@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Dict
+from typing import Any, Dict
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,7 @@ class ThemeConfig:
     bg_panel: str = "#1C1C20"
     bg_input: str = "#2E2E35"
     bg_card: str = "#25252A"
+    bg_message: str = "#25252A"  # the message pill, whose red and amber text must read on it
     bg_header: str = "#2B2B31"
     bg_selected: str = "#3A3A40"
     bg_hover: str = "#3E3E45"
@@ -42,9 +43,8 @@ class ThemeConfig:
     bg_primary_hover: str = "#824747"
     # The name of an edited control. A warning takes a sign in warn_amber.
     mark_edited: str = "#FFFFFF"
-    # The canvas strip's job bar: it takes the red that stands out more from the canvas background.
-    progress_fill: str = "#9C3B3B"
-    progress_fill_light: str = "#C47C7C"
+    # The message pill's job bar: a red light enough to read as progress on its dark plate.
+    progress_fill: str = "#C47C7C"
     bg_accent_muted: str = "#3F3939"
     border_well: str = "#2B2B34"
     border_input: str = "#34343C"
@@ -133,12 +133,16 @@ class ThemeConfig:
     mode_bw: str = "#8C8C8C"
     mode_e6: str = "#4FB0D8"
 
-    # Canvas background swatches, equal CIE L* steps from black to white.
+    # Canvas background swatches: charcoal sits near the dark panels, the others are equal CIE L*
+    # steps from black to white.
     canvas_bg_black: str = "#070707"
+    canvas_bg_charcoal: str = "#18181B"
     canvas_bg_dark_grey: str = "#3A3A3A"
     canvas_bg_mid_grey: str = "#6F6F6F"
     canvas_bg_light_grey: str = "#AAAAAA"
     canvas_bg_white: str = "#E8E8E8"
+    # The background until one is picked: an index in CANVAS_COLORS (canvas/toolbar.py).
+    canvas_bg_default: int = 5
 
     # Status semantic
     status_success: str = "#33AD83"
@@ -163,7 +167,7 @@ class ThemeConfig:
 THEME = ThemeConfig()
 DEFAULT_SCHEME = "dark"
 # The tokens each scheme changes; a token that is not listed is the same in all of them.
-SCHEMES: Dict[str, Dict[str, str]] = {
+SCHEMES: Dict[str, Dict[str, Any]] = {
     DEFAULT_SCHEME: {},
     "gray": {
         "bg_well": "#2F2F2F",
@@ -172,6 +176,7 @@ SCHEMES: Dict[str, Dict[str, str]] = {
         "bg_panel": "#323232",
         "bg_input": "#2F2F2F",
         "bg_card": "#3A3A3A",
+        "bg_message": "#323232",
         "bg_header": "#414141",
         "bg_selected": "#484848",
         "bg_hover": "#4C4C4C",
@@ -181,6 +186,7 @@ SCHEMES: Dict[str, Dict[str, str]] = {
         "border_primary": "#4C4C4C",
         "border_color": "#595959",
         "border_hover": "#606060",
+        "canvas_bg_default": 2,
     },
 }
 

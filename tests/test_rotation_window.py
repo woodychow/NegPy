@@ -13,12 +13,13 @@ from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from negpy.desktop.controller import AppController
-from negpy.desktop.session import DesktopSessionManager, ToolMode
+from negpy.desktop.session import DesktopSessionManager, FrameBatch, ToolMode
 from negpy.desktop.view.canvas import overlay as overlay_module
 from negpy.desktop.view.canvas.film_view import film_to_texture, film_view, print_film_scale
 from negpy.desktop.view.mac_menu_bar import MacMenuBar
 from negpy.desktop.view.main_window import _PANEL_FITS_TABS_KEY, MainWindow
 from negpy.desktop.view.sidebar.favourites import mirror_slider
+from negpy.desktop.view.sidebar.files import table_color
 from negpy.desktop.view.sidebar.geometry import GeometrySidebar
 from negpy.domain.models import WorkspaceConfig
 from negpy.features.exposure.placement import ZonePin
@@ -1978,3 +1979,40 @@ def test_a_layout_from_before_the_tab_row_grew_opens_with_every_tab_once(qapp, t
         for run in runs:
             run.win.close()
             _shut(run)
+
+
+def test_the_message_pill_belongs_to_the_real_window(app):
+    win, hud = app.win, app.win.canvas.hud
+    hud.showMessage("")  # an earlier test can leave one
+    assert win.strip_splitter.ground == table_color(app.state.canvas_bg_index)
+    try:
+        hud.update_info("a.tif", "Grade 2")
+        win.loading_overlay.slow.emit()
+        assert hud.message.text() == "Processing…"
+        hud.showMessage("Could not write a.tif", kind="error")
+        win.loading_overlay.slow.emit()
+        assert hud.message.text() == "Could not write a.tif", "the load does not wipe out a message"
+        hud.showMessage("")
+        assert hud.message.text() == "Processing…", "and says so again after it"
+
+        hud.update_info("", "")
+        assert hud.pill.isHidden(), "with no strip the note would cover the photo"
+        hud.update_info("a.tif", "Grade 2")
+        win.loading_overlay._timeout.timeout.emit()
+        assert hud.pill.isHidden(), "it ends with the scrim, also when no picture comes"
+        hud.update_info("", "")
+
+        hud.showMessage("Settings copied")
+        assert hud.pill.parentWidget() is win.central_stack.currentWidget()
+        spot = hud.pill.mapTo(win, hud.pill.rect().center())
+        assert win.childAt(spot) in (win.canvas, *win.canvas.findChildren(QWidget)), "the photo below keeps the mouse"
+        hud.offer_undo("Reset Frames")
+        button = hud.undo_button
+        assert win.childAt(button.mapTo(win, button.rect().center())) is button
+        app.ctl.session.last_batch = FrameBatch("Reset Frames", "", app.state.config)
+        app.ctl.undo_last_batch()
+        assert button.isHidden(), "nothing is left to undo"
+    finally:
+        hud.withdraw_undo()
+        hud.showMessage("")
+        win._refresh_image_info()

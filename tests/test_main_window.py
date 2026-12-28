@@ -140,6 +140,15 @@ class TestBatchReportsInTheStrip(unittest.TestCase):
         stub.canvas.hud.showMessage.assert_not_called()
         stub.canvas.hud.set_progress.assert_called_once_with(1, 3)
 
+    def test_one_new_scan_from_the_hot_folder_shows_nothing(self):
+        from negpy.desktop.view.main_window import MainWindow
+
+        stub = self._stub(hot_folder_sequence_active=True)
+        MainWindow._on_batch_started(stub, "Hashing files", False)
+        MainWindow._on_batch_progress(stub, 1, 1, "a.tif")
+        stub.canvas.hud.showMessage.assert_not_called()
+        stub.canvas.hud.set_progress.assert_not_called()
+
     def test_abortable_batch_reports_each_item_and_offers_abort(self):
         from negpy.desktop.view.main_window import MainWindow
 

@@ -5936,11 +5936,13 @@ class TestDiscoveryProgressPopup(unittest.TestCase):
 
         self.assertTrue(task.half_frame)
 
-    def test_progress_feeds_popup(self):
-        progress = []
+    def test_progress_feeds_the_batch_alone_which_the_window_keeps_quiet_for_the_hot_folder(self):
+        progress, direct = [], []
         self.controller.batch_progress.connect(lambda c, t, n: progress.append((c, t, n)))
+        self.controller.status_message_requested.connect(lambda *a: direct.append(a))
+        self.controller.status_progress_requested.connect(lambda *a: direct.append(a))
         self.controller._on_discovery_progress(2, 5, "x")
-        self.assertEqual(progress, [(2, 5, "x")])
+        self.assertEqual((progress, direct), ([(2, 5, "x")], []))
 
     def test_finished_closes_popup_before_thumbnails(self):
         order = []
@@ -6060,6 +6062,16 @@ class TestHotFolderSequenceState(unittest.TestCase):
         self.controller.generate_missing_thumbnails = MagicMock()
         self.controller._on_discovery_finished([{"name": "hot", "path": "/hot.dng", "hash": "h1"}])
         self.assertFalse(self.controller.hot_folder_sequence_active)
+
+    def test_a_hot_folder_scan_posts_no_message_of_its_own(self):
+        messages = []
+        self.controller.status_message_requested.connect(lambda text, *_: messages.append(text))
+        self.controller.request_asset_discovery(["/hot.dng"], hot_folder=True)
+        self.assertEqual(messages, [])
+        self.controller._on_discovery_finished([])
+        messages.clear()
+        self.controller.request_asset_discovery(["/manual.dng"])
+        self.assertEqual(messages, ["Scanning for assets…"])
 
     def test_hot_folder_sequence_clears_on_discovery_error(self):
         self.controller.request_asset_discovery(["/hot.dng"], hot_folder=True)

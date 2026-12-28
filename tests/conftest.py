@@ -76,6 +76,27 @@ def _no_update_check(monkeypatch):
     monkeypatch.setattr("negpy.desktop.view.widgets.update_dialog.find_update", lambda *a, **k: None)
 
 
+_kept_windows: list = []
+
+
+def kept_window(window):
+    """Holds *window* until its test ends. One that only its own children hold is freed by a later
+    collection, on whichever thread that runs. Import it from tests.conftest: conftest is a second copy."""
+    _kept_windows.append(window)
+    return window
+
+
+@pytest.fixture(autouse=True)
+def _delete_kept_windows():
+    from PyQt6 import sip
+
+    yield
+    while _kept_windows:
+        window = _kept_windows.pop()
+        if not sip.isdeleted(window):
+            sip.delete(window)
+
+
 @pytest.fixture
 def top_level_show_spy(qapp):
     """Record widgets exposed as unowned top-level windows during construction."""

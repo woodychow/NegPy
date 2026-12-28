@@ -59,10 +59,10 @@ def test_assign_keeps_undo_steps_for_other_frames(qapp) -> None:
 
 def test_assign_is_one_undoable_batch(qapp) -> None:
     mgr = _session()
-    batches: list[bool] = []
-    mgr.batch_recorded.connect(lambda: batches.append(True))
+    batches: list[str] = []
+    mgr.batch_recorded.connect(batches.append)
     mgr.assign_capture_times({"h1": _fields("2026-10-25 12:01:00"), "h2": _fields("2026-10-25 12:02:00")})
-    assert batches == [True]
+    assert batches == [mgr.last_batch.label] and batches[0], "Undo names the change by this"
 
 
 def test_assign_without_changes_writes_nothing(qapp) -> None:
