@@ -26,6 +26,16 @@ def test_pick_channels_matches_numpy(dtype):
     np.testing.assert_array_equal(rgbscan.assemble_rgb(r, g, b, align=False), want)
 
 
+def test_stack_channels_matches_numpy():
+    # 140 x 150 needs more than one of the kernel's blocks.
+    planes = [_img(seed, (140, 150)) for seed in (7, 8, 9)]
+    np.testing.assert_array_equal(negpy_core.stack_channels(*planes), np.stack(planes, axis=-1))
+    with pytest.raises(ValueError, match="one shape"):
+        negpy_core.stack_channels(planes[0], planes[1][:-1], planes[2])
+    with pytest.raises(ValueError, match="HxW"):
+        negpy_core.stack_channels(*[_img(1)] * 3)
+
+
 def test_extract_channel_matches_numpy():
     img = _img(5, (20, 30, 4))
     np.testing.assert_array_equal(negpy_core.extract_channel(img, 2), img[..., 2])

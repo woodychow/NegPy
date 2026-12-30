@@ -1,6 +1,7 @@
 import os
 from dataclasses import replace
 
+import negpy_core
 import numpy as np
 import pytest
 
@@ -11,6 +12,8 @@ from negpy.features.rgbscan.logic import (
     BLUE,
     GREEN,
     RED,
+    _registration,
+    estimate_registration,
     estimate_shift,
     assemble_rgb,
     classify_channel,
@@ -103,6 +106,399 @@ def test_assemble_rgb_alignment_reduces_misregistration():
 def test_assemble_rgb_leaves_the_green_exposure_unresampled():
     _base, r, g, b = _scene_triplet(0.5, 0.5)
     assert np.array_equal(assemble_rgb(r, g, b, align=True)[..., 1], g[..., 1])
+
+
+def _grain(h=900, w=1200, seed=3):
+    """Film grain over a soft picture, as transmittance."""
+    rng = np.random.default_rng(seed)
+    picture = cv2.GaussianBlur(rng.random((h, w), dtype=np.float32), (0, 0), 40)
+    picture = 0.1 + 0.5 * (picture - picture.min()) / np.ptp(picture)
+    grain = cv2.GaussianBlur(rng.standard_normal((h, w), dtype=np.float32), (0, 0), 1.0)
+    return picture * np.exp(0.25 * grain)
+
+
+def _drawn(img, grow=0.0, turn=0.0, dx=0.0, dy=0.0):
+    """`img` as another exposure shows it: grown and turned about its middle, then shifted."""
+    h, w = img.shape
+    mid = np.array([(w - 1) / 2, (h - 1) / 2])
+    linear = np.array([[1 + grow, -turn], [turn, 1 + grow]])
+    m = np.column_stack((linear, np.array([dx, dy]) + mid - linear @ mid))
+    return cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REFLECT), m
+
+
+def _corner_gap(found, true, shape):
+    h, w = shape
+    corners = np.array([[0, 0, 1], [w - 1, 0, 1], [0, h - 1, 1], [w - 1, h - 1, 1]], dtype=np.float64)
+    return float(np.abs(corners @ (found - true).T).max())
+
+
+def _moved(dx=0.0, dy=0.0):
+    return np.array([[1.0, 0.0, dx], [0.0, 1.0, dy]])
+
+
+@pytest.mark.parametrize("grow,turn,dx,dy", [(0, 0, 0.37, -1.62), (1e-3, 0, 0.4, 0.2), (0, 8e-4, -0.3, 0.7), (-7e-4, 5e-4, 12.4, -9.3)])
+def test_registration_finds_shift_size_and_turn(grow, turn, dx, dy):
+    ref = _grain()
+    mov, true = _drawn(ref, grow, turn, dx, dy)
+    [(found, share)] = estimate_registration(ref, mov, _moved(dx + 1.5, dy - 1.5), 5e-4)
+    assert _corner_gap(found, true, ref.shape) < 0.05 and share > 0.9
+
+
+@pytest.mark.parametrize("grow,turn,dx,dy", [(4e-3, 0, 5, 3), (0, 3e-3, -8, 4), (0, 0, 90, -60), (-3e-3, 2e-3, 40, 30)])
+def test_registration_of_a_large_change_starts_from_a_small_copy(grow, turn, dx, dy):
+    """One shift for all windows would leave the outer ones out of reach."""
+    ref = _grain(1800, 2700)
+    mov, true = _drawn(ref, grow, turn, dx, dy)
+    assert _corner_gap(_registration(ref, mov, 100.0, 5e-4), true, ref.shape) < 0.1
+
+
+def test_registration_reads_the_grain_not_the_scene_edges():
+    """The lens that took the photo leaves its own fringes on the scene's edges, and those are not the scan's."""
+    ref = _grain()
+    scene = np.ones(ref.shape, np.float32)
+    rng = np.random.default_rng(1)
+    for x, y in rng.integers(20, 860, (60, 2)):
+        cv2.rectangle(scene, (int(x * 1.3), int(y)), (int(x * 1.3) + 90, int(y) + 60), float(rng.uniform(0.3, 1.0)), -1)
+    scene = cv2.GaussianBlur(scene, (0, 0), 2.0)
+    fringed, _ = _drawn(scene, 3e-3)
+    mov, true = _drawn(ref * fringed, 0, 0, 0.6, -0.4)
+    [(found, _share)] = estimate_registration(ref * scene, mov, _moved(), 5e-4)
+    assert _corner_gap(found, true, ref.shape) < 0.15
+
+
+def test_registration_past_a_holder_bare_light_and_sensor_dust():
+    """The holder and bare light hold no grain, and dust on the sensor stays where it is while the film moves."""
+    ref = _grain(1400, 2100)
+    ref[:200] = 0.0
+    ref[:, :300] = 0.9
+    mov, true = _drawn(ref, 1e-3, 5e-4, 0.8, -0.6)
+    mov = mov.clip(0)
+    for x, y in np.random.default_rng(4).integers(50, 1350, (12, 2)):
+        for img in (ref, mov):
+            cv2.circle(img, (int(x * 1.5), int(y)), 5, 0.02, -1)
+    [(found, _share)] = estimate_registration(ref, mov, _moved(), 5e-4)
+    assert _corner_gap(found, true, ref.shape) < 0.05
+
+
+def _noisy(img, seed):
+    """`img` with noise of its own, so a window of grain reads as weak as on a real scan."""
+    return (img * np.exp(0.35 * np.random.default_rng(seed).standard_normal(img.shape, dtype=np.float32))).astype(np.float32)
+
+
+def test_a_sharp_thing_beside_the_film_does_not_outvote_it():
+    """A holder in focus stays put while the film slips, and its windows agree far better than grain does."""
+    ref = _grain(1800, 2700)
+    mov, true = _drawn(ref, 0, 0, 1.7, 1.4)
+    ref, mov = _noisy(ref, 1), _noisy(mov, 2)
+    ref[:, :600] = mov[:, :600] = _grain(1800, 600, seed=8)
+    found = estimate_registration(ref, mov, _moved(), 5e-4)[0][0]
+    assert _corner_gap(found, true, ref.shape) < 0.3
+
+
+def _half_frame_in_a_holder(grow, dx, dy):
+    """Half frame or 110 film: more windows show the holder than the film. Only the film moved between the shots."""
+    ref, holder = _grain(1800, 2700), 0.05 * _grain(1800, 2700, seed=8)
+    mov, moved = _drawn(ref, grow, 0, dx, dy)
+    still, held = _drawn(holder, grow)
+    film = np.zeros(ref.shape, bool)
+    film[200:1600, 850:1850] = True
+    return np.where(film, ref, holder), np.where(film, mov, still), held, moved
+
+
+@pytest.mark.parametrize("grow", [0, 1.5e-3])
+def test_a_holder_and_the_film_get_a_fit_each(grow):
+    """The film's windows span too little of the frame to tell a size, but one lens drew both parts.
+    The holder fills more windows, but the film fills the middle."""
+    ref, mov, held, moved = _half_frame_in_a_holder(grow, 8.0, -5.0)
+    (inner, fewer), (outer, most) = estimate_registration(ref, mov, _moved(), 5e-4)
+    assert _corner_gap(outer, held, ref.shape) < 0.05 and most >= 1 / 3
+    assert _corner_gap(inner, moved, ref.shape) < 0.05 and fewer < most
+
+
+@pytest.mark.parametrize("grow,dx,dy", [(0, 8.0, -5.0), (0, 1.0, -0.7), (1e-3, 8.0, -5.0)])
+def test_a_holder_that_fills_most_of_the_view_does_not_hold_the_film(grow, dx, dy):
+    """The whole frame saw which part moved."""
+    ref, mov, _held, moved = _half_frame_in_a_holder(grow, dx, dy)
+    assert _corner_gap(_registration(ref, mov, 54.0, 5e-4), moved, ref.shape) < 0.05
+
+
+def test_a_holder_does_not_hold_film_that_moved_past_the_first_search():
+    """No window reads the film at first, so the holder is the only fit."""
+    ref, mov, held, moved = _half_frame_in_a_holder(0, 45.0, -30.0)
+    [(only, share)] = estimate_registration(ref, mov, _moved(), 5e-4)
+    assert _corner_gap(only, held, ref.shape) < 0.05 and share >= 1 / 3
+    assert _corner_gap(_registration(ref, mov, 54.0, 5e-4), moved, ref.shape) < 0.05
+
+
+def test_a_holder_does_not_hold_film_with_too_few_windows_of_its_own():
+    """A preview has few windows. The holder is the only fit, and the whole frame's shift moves the channel."""
+    ref, mov, _held, _moved_film = _half_frame_in_a_holder(0, 9.0, -6.0)
+    ref, mov = (negpy_core.resize_area(img, (1350, 900)) for img in (ref, mov))
+    [(only, share)] = estimate_registration(ref, mov, _moved(), 5e-4)
+    assert _corner_gap(only, _moved(), ref.shape) < 0.05 and share >= 1 / 3
+    found = _registration(ref, mov, 54.0, 5e-4)
+    assert np.array_equal(found, _moved(*estimate_shift(ref, mov)))
+    assert _corner_gap(found, _moved(4.5, -3.0), ref.shape) < 0.5
+
+
+def _small_in_a_wide_view(dx, dy, box=np.s_[500:1300, 750:1950]):
+    """A small piece of film; the rest of the frame holds only sensor noise."""
+    noise = np.random.default_rng(2)
+    ref = _grain(1800, 2700)
+    mov, true = _drawn(ref, 0, 0, dx, dy)
+    film = np.zeros(ref.shape, bool)
+    film[box] = True
+    ref, mov = (np.where(film, img, noise.normal(0.5, 0.02, ref.shape)).astype(np.float32) for img in (ref, mov))
+    return ref, mov, true
+
+
+def test_registration_of_a_small_frame_in_a_wide_view(monkeypatch):
+    from negpy.features.rgbscan import logic
+
+    ref, mov, true = _small_in_a_wide_view(1.3, -0.7)
+    [(found, share)] = estimate_registration(ref, mov, _moved(), 5e-4)
+    assert _corner_gap(found, true, ref.shape) < 0.05 and share < 1 / 3
+    # The whole frame's shift confirms it, so no window is read again.
+    widths = []
+    monkeypatch.setattr(logic, "estimate_registration", lambda *a: (widths.append(a[0].shape[1]), estimate_registration(*a))[1])
+    assert np.array_equal(_registration(ref, mov, 54.0, 5e-4), found)
+    assert widths == [2700]
+
+
+@pytest.mark.parametrize("box", [np.s_[:, 1000:1700], np.s_[600:1200, :]])
+def test_a_strip_of_film_gives_a_shift_only(box):
+    """Windows on one side of the frame cannot tell size and turn for the other."""
+    ref, mov, true = _small_in_a_wide_view(1.3, -0.7, box)
+    [(found, _share)] = estimate_registration(ref, mov, _moved(), 5e-4)
+    assert np.array_equal(found[:, :2], np.eye(2)) and _corner_gap(found, true, ref.shape) < 0.05
+
+
+def test_registration_gives_up_without_shared_grain():
+    assert estimate_registration(_grain(seed=1), _grain(seed=2), _moved(), 5e-4) == []
+    assert estimate_registration(np.full((900, 1200), 0.5, np.float32), _grain(), _moved(), 5e-4) == []
+    small = _grain(100, 150)
+    assert estimate_registration(small, small, _moved(), 5e-4) == []
+
+
+def _read_as(monkeypatch, rows):
+    """`estimate_registration` of a frame whose 96 windows read `rows`: (dx, dy, strength) each."""
+    monkeypatch.setattr(negpy_core, "window_shifts", lambda *a: np.array(rows, dtype=np.float64))
+    blank = np.zeros((2100, 3200), np.float32)
+    return estimate_registration(blank, blank, _moved(), 5e-4)
+
+
+def _mixed(rows):
+    """The rows spread over the frame, so that no group of windows sits on one side."""
+    return [rows[i * 37 % 96] for i in range(96)]
+
+
+def test_windows_that_move_apart_give_two_fits(monkeypatch):
+    rows = _mixed([(0.3, 0.2, 0.5)] * 56 + [(9.0, 9.0, 0.5)] * 32 + [(0.0, 0.0, 0.0)] * 8)
+    (first, most), (second, fewer) = _read_as(monkeypatch, rows)
+    np.testing.assert_allclose([first, second], [_moved(0.3, 0.2), _moved(9.0, 9.0)], atol=1e-9)
+    assert (most, fewer) == (56 / 96, 32 / 96)
+
+
+@pytest.mark.parametrize("part,comes_first", [(np.s_[3:5, :], True), (np.s_[:, 4:8], True), (np.s_[2:5, 6:9], False)])
+def test_the_fit_that_fills_the_middle_comes_first(monkeypatch, part, comes_first):
+    """A film strip or a half frame in a larger holder does. A few windows near the middle do not."""
+    shift = np.full((8, 12), 9.0)
+    shift[part] = 0.3
+    (first, _), (second, _) = _read_as(monkeypatch, [(s, s, 0.5) for s in shift.ravel()])
+    want = [_moved(0.3, 0.3), _moved(9.0, 9.0)]
+    np.testing.assert_allclose([first, second], want if comes_first else want[::-1], atol=1e-9)
+
+
+@pytest.mark.parametrize("agree,scattered", [(8, 0), (8, 12), (20, 76)])
+def test_registration_gives_up_when_few_windows_agree(monkeypatch, agree, scattered):
+    """Too few in all, or too few of those that read something."""
+    far = np.random.default_rng(0).uniform(-25, 25, (scattered, 2))
+    rows = [(0.0, 0.0, 0.5)] * agree + [(*xy, 0.5) for xy in far] + [(0.0, 0.0, 0.0)] * (96 - agree - scattered)
+    assert _read_as(monkeypatch, _mixed(rows)) == []
+
+
+def test_windows_at_the_edge_of_the_fit_are_no_second_group(monkeypatch):
+    close = np.random.default_rng(0).normal(0, 0.1, (96, 2)) + np.where(np.arange(96) < 84, 0.0, 0.45)[:, None]
+    assert len(_read_as(monkeypatch, _mixed([(*xy, 0.5) for xy in close]))) == 1
+
+
+def test_registration_gives_up_when_the_agreement_is_loose(monkeypatch):
+    rng = np.random.default_rng(0)
+    assert len(_read_as(monkeypatch, [(*rng.normal(0, 0.15, 2), 0.5) for _ in range(96)])) == 1
+    assert _read_as(monkeypatch, [(*rng.uniform(-1.5, 1.5, 2), 0.5) for _ in range(96)]) == []
+
+
+def test_registration_gives_up_when_the_windows_scatter():
+    ref = _grain(1800, 2700)
+    rng = np.random.default_rng(6)
+    mov = np.empty_like(ref)
+    for y in range(0, 1800, 100):
+        for x in range(0, 2700, 100):
+            dx, dy = rng.integers(-2, 3, 2)
+            mov[y : y + 100, x : x + 100] = np.roll(ref, (dy, dx), (0, 1))[y : y + 100, x : x + 100]
+    assert estimate_registration(ref, mov, _moved(), 5e-4) == []
+
+
+def _exposures(ref, red, blue, dtype=np.float32):
+    out = []
+    for ch, plane in ((0, red), (1, ref), (2, blue)):
+        frame = np.zeros((*ref.shape, 3), np.float32)
+        frame[..., ch] = plane
+        out.append(frame if dtype == np.float32 else (frame.clip(0, 1) * 65535).round().astype(dtype))
+    return out
+
+
+@pytest.mark.parametrize("dtype,scale", [(np.float32, 1.0), (np.uint16, 65535.0)])
+def test_assemble_rgb_lines_up_the_corners(dtype, scale):
+    """A shift alone leaves the corners of a larger blue exposure off."""
+    ref = _grain()
+    blue, _ = _drawn(ref, 1e-3, 0, 0.3, 0.2)
+    red, _ = _drawn(ref, 0, 0, -0.4, 0.5)
+    out = assemble_rgb(*_exposures(ref, red, blue, dtype), align=True) / scale
+    for part in (np.s_[20:200, 20:260], np.s_[-200:-20, -260:-20]):
+        for ch in (0, 2):
+            assert np.corrcoef(out[part][..., ch].ravel(), ref[part].ravel())[0, 1] > 0.999
+
+
+def test_dust_that_stays_put_does_not_hold_a_moved_film():
+    """The film moved past the first search, so only the dust on the sensor lines up there, at no shift."""
+    ref = _grain(1800, 2700)
+    red, true = _drawn(ref, 0, 0, 45.0, -38.0)
+    for x, y in np.random.default_rng(4).integers(50, 1750, (26, 2)):
+        for img in (ref, red):
+            cv2.circle(img, (int(x * 1.5), int(y)), 9, 0.02, -1)
+    [(still, share)] = estimate_registration(ref, red, _moved(), 5e-4)
+    assert _corner_gap(still, _moved(), ref.shape) < 0.5 and share < 1 / 3
+    assert _corner_gap(_registration(ref, red, 54.0, 5e-4), true, ref.shape) < 0.05
+
+
+@pytest.mark.parametrize("guess", [(3000.0, 0.0), (float("nan"), 0.0)])
+def test_an_implausible_whole_frame_shift_does_not_move_a_channel(monkeypatch, guess):
+    """The whole-frame estimate can fail where few windows hold film. The grain still lines up."""
+    from negpy.features.rgbscan import logic
+
+    ref, mov, true = _small_in_a_wide_view(1.3, -0.7)
+    asked = []
+    monkeypatch.setattr(logic, "estimate_shift", lambda *a: asked.append(a) or guess)
+    assert _corner_gap(_registration(ref, mov, 54.0, 5e-4), true, ref.shape) < 0.05
+    assert len(asked) == 1
+    monkeypatch.setattr(logic, "estimate_registration", lambda *a: [(true, 0.2), (_moved(), 0.7)])
+    assert np.array_equal(_registration(ref, mov, 54.0, 5e-4), true)
+
+
+@pytest.mark.parametrize("guess,moves", [((53.0, 0.0), True), ((55.0, 0.0), False), ((0.0, -55.0), False), ((float("nan"), 0.0), False)])
+def test_the_whole_frame_shift_has_a_limit(monkeypatch, guess, moves):
+    """A blank frame has no grain that could prove a shift."""
+    from negpy.features.rgbscan import logic
+
+    blank = np.full((1800, 2700), 0.5, np.float32)
+    monkeypatch.setattr(logic, "estimate_shift", lambda *a: guess)
+    found = _registration(blank, blank, 54.0, 5e-4)
+    assert found is None if not moves else np.array_equal(found, _moved(*guess))
+
+
+def test_clipped_light_does_not_hold_a_moved_film():
+    """Shrinking a clipped area leaves the same faint ripple in every exposure, which must not read as grain."""
+    ref = _grain(2100, 3150)
+    mov, _ = _drawn(ref, 0, 0, 9.0, -6.0)
+    for img in (ref, mov):
+        img[:600] = img[1500:] = 1.0
+    size = (1536, 1024)
+    ref, mov = (negpy_core.resize_area(img, size) for img in (ref, mov))
+    want = _moved(9.0 * 1536 / 3150, -6.0 * 1024 / 2100)
+    assert _corner_gap(_registration(ref, mov, 54.0, 5e-4), want, ref.shape) < 0.1
+
+
+def test_a_still_holder_does_not_hold_film_too_noisy_to_read():
+    """Only the holder's windows agree, at no shift. The whole frame saw the film move, and it decides."""
+    ref = _grain(1800, 2700)
+    mov, true = _drawn(ref, 0, 0, 10.0, -5.0)
+    noise = np.random.default_rng(9)
+    ref, mov = ((p * np.exp(0.7 * noise.standard_normal(p.shape, dtype=np.float32))).astype(np.float32) for p in (ref, mov))
+    ref[:, :560] = mov[:, :560] = 0.3 * _grain(1800, 560, seed=8)
+    [(still, share)] = estimate_registration(ref, mov, _moved(), 5e-4)
+    assert _corner_gap(still, _moved(), ref.shape) < 0.1 and share < 1 / 3
+    assert _corner_gap(_registration(ref, mov, 54.0, 5e-4), true, ref.shape) < 1.0
+
+
+_FRAME = (2049, 3072)
+_WHOLE = _moved(8.0, -4.0)
+
+
+def _about(size, dx, dy):
+    """Grown by `size` about the middle of the frame, which moves by (dx, dy)."""
+    h, w = _FRAME
+    return np.array([[1 + size, 0.0, dx - size * (w - 1) / 2], [0.0, 1 + size, dy - size * (h - 1) / 2]])
+
+
+@pytest.mark.parametrize(
+    "still,coarse,again,want",
+    [
+        # A sure fit counts within 0.9 px of the whole frame's shift mid-frame, at any size.
+        ([(_about(5e-3, 8.8, -4.8), 0.34)], [], [], _about(5e-3, 8.8, -4.8)),
+        ([(_about(0, 9.0, -4.0), 0.9)], [], [], _WHOLE),
+        ([(_about(0, 8.0, -5.0), 0.9)], [], [], _WHOLE),
+        # A minority must also lie within 2 px at the corners.
+        ([(_about(1e-3, 8.4, -4.0), 0.33)], [], [], _about(1e-3, 8.4, -4.0)),
+        ([(_about(1e-3, 8.6, -4.0), 0.33)], [], [], _WHOLE),
+        # Two parts of the view moved apart, the film's fit first: the whole frame may read nearer to the holder's.
+        ([(_about(0, 8.6, -4.0), 0.4), (_about(0, 8.2, -4.0), 0.5)], [], [], _about(0, 8.6, -4.0)),
+        ([(_moved(), 0.4), (_about(0, 8.2, -4.0), 0.5)], [], [], _about(0, 8.2, -4.0)),
+        # When the first one fails only at the corners, the other is no better proof.
+        ([(_about(1e-3, 8.6, -4.0), 0.33), (_about(0, 8.2, -4.0), 0.5)], [], [], _WHOLE),
+        # Mid-frame counts. At the corners the size of the film's fit adds to its distance from a plain shift.
+        ([(_about(1e-3, 8.3, -4.0), 0.8), (_about(0, 7.2, -4.0), 0.1)], [], [], _about(1e-3, 8.3, -4.0)),
+        ([(_moved(), 0.9)], [], [(_about(2e-3, 8.1, -4.1), 0.4)], _about(2e-3, 8.1, -4.1)),
+        ([(_moved(), 0.9)], [], [(_about(2e-3, 8.1, -4.1), 0.2)], _WHOLE),
+        # The small copy only gives a start: a blurred exposure looks larger there than it is.
+        ([], [(_about(2e-3, 8.0, -4.0), 0.9)], [], _WHOLE),
+    ],
+)
+def test_the_whole_frame_must_confirm_a_fit(monkeypatch, still, coarse, again, want):
+    from negpy.features.rgbscan import logic
+
+    blank = np.zeros(_FRAME, np.float32)
+    answers = [still, coarse, again]
+    monkeypatch.setattr(logic, "estimate_shift", lambda *a: (8.0, -4.0))
+    monkeypatch.setattr(logic, "estimate_registration", lambda *a: answers.pop(0))
+    np.testing.assert_allclose(_registration(blank, blank, 60.0, 5e-4), want, atol=1e-9)
+
+
+@pytest.mark.parametrize("dx,kept", [(8.28, True), (8.32, False)])
+def test_a_small_frame_keeps_the_whole_limit(monkeypatch, dx, kept):
+    """The whole frame's shift is read at the frame's own size there, not on a smaller copy."""
+    from negpy.features.rgbscan import logic
+
+    blank, fit = np.zeros((400, 600), np.float32), _moved(dx, -4.0)
+    monkeypatch.setattr(logic, "estimate_shift", lambda *a: (8.0, -4.0))
+    monkeypatch.setattr(logic, "estimate_registration", lambda *a: [(fit, 0.9)])
+    assert np.array_equal(_registration(blank, blank, 60.0, 5e-4), fit if kept else _WHOLE)
+
+
+@pytest.mark.parametrize("share,want", [(0.9, np.array([[1.002, 0, 7.5], [0, 1.002, -3.0]])), (0.2, _WHOLE)])
+def test_the_small_copy_gives_a_start_only_when_most_of_it_agrees(monkeypatch, share, want):
+    from negpy.features.rgbscan import logic
+
+    blank = np.zeros(_FRAME, np.float32)
+    starts = []
+    coarse = [(np.array([[1.002, 0.0, 2.5], [0.0, 1.002, -1.0]]), share), (_moved(), 0.3)]
+    monkeypatch.setattr(logic, "estimate_shift", lambda *a: (8.0, -4.0))
+    monkeypatch.setattr(
+        logic, "estimate_registration", lambda ref, mov, start, floor: starts.append(start) or (coarse if ref.shape[1] == 1024 else [])
+    )
+    _registration(blank, blank, 60.0, 5e-4)
+    np.testing.assert_allclose(starts, [_moved(), _moved(8.0 / 3, -4.0 / 3), want], atol=1e-9)
+
+
+def test_the_log_floor_follows_the_sample_scale(monkeypatch):
+    from negpy.features.rgbscan import logic
+
+    floors = []
+    monkeypatch.setattr(logic, "estimate_registration", lambda ref, mov, start, floor: floors.append(floor) or [])
+    for dtype in (np.float32, np.uint16):
+        assemble_rgb(*_exposures(_texture(), _texture(), _texture(), dtype), align=True)
+    half = len(floors) // 2
+    assert set(floors[:half]) == {5e-4} and set(floors[half:]) == {5e-4 * 65535}
 
 
 def test_assemble_rgb_no_align_is_plain_stack():
@@ -1013,11 +1409,15 @@ def test_assemble_rgb_aligns_on_the_calling_thread(monkeypatch):
     from negpy.features.rgbscan import logic
 
     threads = []
-    real = logic.estimate_shift
-    monkeypatch.setattr(logic, "estimate_shift", lambda *a: (threads.append(threading.get_ident()), real(*a))[1])
+    for name in ("estimate_shift", "estimate_registration"):
+        real = getattr(logic, name)
+        monkeypatch.setattr(logic, name, lambda *a, _real=real: (threads.append(threading.get_ident()), _real(*a))[1])
     frame = np.random.default_rng(0).random((64, 64, 3), dtype=np.float32)
     assemble_rgb(frame, frame, frame, align=True)
-    assert threads == [threading.get_ident()] * 2
+    assert threads == [threading.get_ident()] * 6
+    threads.clear()
+    assemble_rgb(*_exposures(_grain(), _grain(), _grain()), align=True)
+    assert threads == [threading.get_ident()] * 4
 
 
 def test_assemble_rgb_aligned_uint16_promotes_to_float32_without_integer_wrap():

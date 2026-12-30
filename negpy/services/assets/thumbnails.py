@@ -85,7 +85,7 @@ def _decode_triplet_preview(red_path: str, green_path: str, blue_path: str) -> O
 
     The red file's embedded thumbnail (and a lone decode of it) shows only the red
     channel, so the filmstrip would disagree with the canvas. Alignment is skipped:
-    it's imperceptible at thumbnail scale and avoids a phase-correlation pass per file."""
+    it's imperceptible at thumbnail scale and avoids a registration per file."""
     from negpy.features.rgbscan.logic import assemble_rgb
 
     def _decode(path: str) -> Tuple[np.ndarray, Dict[str, Any]]:

@@ -15,6 +15,18 @@ RED, GREEN, BLUE = 0, 1, 2
 # Estimate translation at this width then scale up: cheaper and denoises the FFT peak.
 _EST_WIDTH = 1024
 
+# Registration: the most windows down and across, and a window's least share of agreeing phase times its
+# width. Then the fewest windows that make a fit, and the share of them all that makes a fit sure.
+_FIT_ROWS, _FIT_COLS = 8, 12
+_MIN_STRENGTH = 16.0
+_MIN_WINDOWS = 9
+_SURE_SHARE = 1 / 3
+# How far a fit may lie from the whole frame's shift, in pixels at the width where that shift is read.
+_MAX_GAP = 0.3
+# What is added to a 0-1 sample before its logarithm, and the largest median error (px) of a fit to trust.
+_LOG_FLOOR = 5e-4
+_MAX_SPREAD = 0.5
+
 # Scene signature: block-averaged mosaic, this many blocks wide.
 _SIG_WIDTH = 96
 # Score only this fraction of the frame. The holder, the rebate and the copy-stand
@@ -369,23 +381,151 @@ def estimate_shift(ref_gray: np.ndarray, mov_gray: np.ndarray) -> Tuple[float, f
     return dx * scale, dy * scale
 
 
+def _window_origins(first: int, last: int, size: int, most: int) -> np.ndarray:
+    """Evenly spread window starts from ``first`` to ``last``, without overlap."""
+    if last < first:
+        return np.zeros(0, dtype=int)
+    return np.linspace(first, last, min(most, 1 + (last - first) // size)).round().astype(int)
+
+
+def _fit_similarity(at: np.ndarray, shift: np.ndarray, weight: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """(size and turn as a 2x2 matrix, shift at the origin) of the weighted least-squares fit of shift = matrix @ at + origin."""
+    total = weight.sum()
+    mid, mean = weight @ at / total, weight @ shift / total
+    p, q = at - mid, shift - mean
+    spread = float(weight @ (p * p).sum(axis=1))
+    size = float(weight @ (p * q).sum(axis=1)) / spread
+    turn = float(weight @ (p[:, 0] * q[:, 1] - p[:, 1] * q[:, 0])) / spread
+    change = np.array([[size, -turn], [turn, size]])
+    return change, mean - change @ mid
+
+
+def _corner_moves(matrix: np.ndarray, w: int, h: int) -> np.ndarray:
+    """How far ``matrix`` moves each corner of a ``w`` x ``h`` frame, as (x, y) rows."""
+    corners = np.array([(x, y) for x in (0, w - 1) for y in (0, h - 1)], dtype=np.float64)
+    return corners @ matrix[:, :2].T + matrix[:, 2] - corners
+
+
+def _fit_windows(at: np.ndarray, rest: np.ndarray, w: int, h: int) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """`_fit_similarity` of the windows that agree with each other, which ones do, and which ones lie well apart
+    from the fit. None when too few agree, or too loosely. Every window counts alike: sharp things read far clearer than grain."""
+    error = np.abs(rest - np.median(rest, axis=0)).max(axis=1)
+    keep = (error < 2.0).astype(np.float64)
+    change, off, spread, reach = np.zeros((2, 2)), np.zeros(2), 0.0, 0.0
+    for _ in range(12):
+        agree = keep > 0
+        if agree.sum() < max(_MIN_WINDOWS, 0.3 * len(keep)):
+            return None
+        # Size and turn need windows on more than one side of the frame.
+        if np.ptp(at[agree, 0]) > 0.4 * w and np.ptp(at[agree, 1]) > 0.4 * h:
+            change, off = _fit_similarity(at, rest, keep)
+        else:
+            change, off = np.zeros((2, 2)), keep @ rest / keep.sum()
+        error = np.hypot(*(rest - at @ change.T - off).T)
+        spread = float(np.median(error[agree]))
+        # Tukey's biweight: a window this far off has no say.
+        reach = min(max(4.0 * spread, 0.2), 1.5)
+        keep = np.clip(1.0 - (error / reach) ** 2, 0.0, None) ** 2
+    return None if spread > _MAX_SPREAD else (change, off, keep > 0, error > 2 * reach)
+
+
+def estimate_registration(ref: np.ndarray, mov: np.ndarray, start: np.ndarray, floor: float) -> List[Tuple[np.ndarray, float]]:
+    """The 2x3 matrix (shift, size, turn) from a pixel of ``ref`` to its place in ``mov``, with the share of
+    the windows that agree. Two when a holder moves apart from the film: first the one that fills the middle of
+    the view. Empty when too few windows agree. ``start`` is a matrix right to a few pixels. At full size the windows match the film's
+    grain, because a scene edge also holds the fringes of the taking lens."""
+    h, w = ref.shape
+    linear, move = start[:, :2], start[:, 2]
+    away = _corner_moves(start, w, h)
+    left, top = np.ceil(np.maximum(-away.min(axis=0), 0)).astype(int)
+    right, bottom = np.ceil(np.maximum(away.max(axis=0), 0)).astype(int)
+    for size in (256, 128):
+        ys = _window_origins(top, h - size - bottom, size, _FIT_ROWS)
+        xs = _window_origins(left, w - size - right, size, _FIT_COLS)
+        if min(len(ys), len(xs)) >= 3:
+            break
+    else:
+        return []
+    here = np.array([(x, y) for y in ys for x in xs])
+    middle = here + (size - 1) / 2
+    expected = middle @ linear.T + move - middle
+    there = here + np.rint(expected).astype(int)
+    found = negpy_core.window_shifts(ref, mov, size, np.hstack((here[:, ::-1], there[:, ::-1])).tolist(), floor)
+    # Windows without shared grain read less: bare light, a holder out of focus, deep noise.
+    clear = found[:, 2] > _MIN_STRENGTH / size
+    center = np.array([(w - 1) / 2, (h - 1) / 2])
+    at, rest = middle[clear] - center, (found[:, :2] - expected)[clear]
+    # A holder surrounds the film, so the film's windows weigh most here.
+    central = np.exp(-8 * ((at / center) ** 2).sum(axis=1))
+    fits: List[Tuple[float, np.ndarray, float]] = []
+    change = np.zeros((2, 2))
+    while len(fits) < 2 and len(at) >= _MIN_WINDOWS:
+        # One camera drew both groups, so the second starts from the size and turn of the first.
+        fit = _fit_windows(at, rest - at @ change.T, w, h)
+        if fit is None:
+            break
+        more, off, agree, apart = fit
+        change = change + more
+        matrix = np.column_stack((linear + change, move + off - change @ center))
+        fits.append((float(central[agree].sum()), matrix, np.count_nonzero(agree) / len(here)))
+        at, rest, central = at[apart], rest[apart], central[apart]
+    return [(matrix, share) for _middle, matrix, share in sorted(fits, key=lambda fit: -fit[0])]
+
+
+def _registration(ref: np.ndarray, mov: np.ndarray, max_shift: float, floor: float) -> Optional[np.ndarray]:
+    """The matrix from ``ref`` to ``mov``: the grain's when the whole frame's shift confirms it, else that
+    shift. An implausible shift proves nothing, so the grain decides alone then. None when it cannot."""
+    h, w = ref.shape
+    # Most scans move by a few pixels.
+    fits = estimate_registration(ref, mov, np.eye(2, 3), floor)
+    shift = np.array(estimate_shift(ref, mov))
+    if not np.abs(shift).max() <= max_shift:  # also refuses NaN
+        return fits[0][0] if fits else None
+    whole = np.column_stack((np.eye(2), shift))
+    middle = np.array([(w - 1) / 2, (h - 1) / 2, 1.0])
+
+    def confirmed(fits: List[Tuple[np.ndarray, float]]) -> Optional[np.ndarray]:
+        """The first fit near the whole frame's shift, measured mid-frame, where size and turn move nothing.
+        A minority can be dust on the sensor, so its fit must lie near at the corners too."""
+        for matrix, share in fits:
+            if np.abs((matrix - whole) @ middle).max() <= _MAX_GAP * max(1.0, w / _EST_WIDTH):
+                near = np.abs(_corner_moves(matrix, w, h) - _corner_moves(whole, w, h)).max() < 2.0
+                return matrix if share >= _SURE_SHARE or near else None
+        return None
+
+    matrix = confirmed(fits)
+    if matrix is None:
+        start = whole
+        if w > _EST_WIDTH:
+            # A larger size or turn takes the outer windows out of reach of one shift.
+            dsize = (_EST_WIDTH, max(1, round(h * _EST_WIDTH / w)))
+            scale = np.array([w / dsize[0], h / dsize[1]])
+            coarse = estimate_registration(
+                negpy_core.resize_area(ref, dsize), negpy_core.resize_area(mov, dsize), np.column_stack((np.eye(2), shift / scale)), floor
+            )
+            if coarse and coarse[0][1] >= _SURE_SHARE:
+                start = np.column_stack((coarse[0][0][:, :2], coarse[0][0][:, 2] * scale))
+        matrix = confirmed(estimate_registration(ref, mov, start, floor))
+    return whole if matrix is None else matrix
+
+
 def _align_to(ref_gray: np.ndarray, mov: np.ndarray, mov_ch: int, max_shift: float) -> np.ndarray:
-    """Extract ``mov_ch`` and shift it so its scene content lines up with ``ref_gray``. No-op if
-    the estimate is implausibly large (correlation failed)."""
+    """Extract ``mov_ch`` and move it so its scene content lines up with ``ref_gray``. No-op if
+    neither the grain nor the whole frame gives a plausible shift."""
     plane = negpy_core.extract_channel(np.ascontiguousarray(mov, dtype=np.float32), mov_ch)
-    dx, dy = estimate_shift(ref_gray, plane)
-    if max(abs(dx), abs(dy)) > max_shift:
+    floor = _LOG_FLOOR * (np.iinfo(mov.dtype).max if np.issubdtype(mov.dtype, np.integer) else 1.0)
+    matrix = _registration(ref_gray, plane, max_shift, floor)
+    if matrix is None:
         return mov[..., mov_ch]
     h, w = plane.shape[:2]
-    matrix = np.array([[1.0, 0.0, -dx], [0.0, 1.0, -dy]], dtype=np.float32).astype(np.float64)
-    return negpy_core.warp_affine(plane, matrix, (w, h), interpolation="cubic")
+    return negpy_core.warp_affine(plane, matrix, (w, h), inverse_map=True, interpolation="cubic")
 
 
 def assemble_rgb(r: np.ndarray, g: np.ndarray, b: np.ndarray, align: bool = True) -> np.ndarray:
     """Assemble one HxWx3 image: red channel from the red shot, green from green, blue from blue.
 
-    With ``align``, red and blue are registered to the green exposure first (sub-pixel
-    translation) to remove fringing from frame-to-frame drift during capture. Green is the
+    With ``align``, red and blue are registered to the green exposure first: shift, size and turn. The
+    film drifts between the shots, and the lens draws each color at its own size. Green is the
     reference because resampling softens a channel and green carries the most detail.
     """
     if not (r.shape == g.shape == b.shape):
@@ -395,9 +535,8 @@ def assemble_rgb(r: np.ndarray, g: np.ndarray, b: np.ndarray, align: bool = True
         max_shift = max(16.0, 0.02 * r.shape[1])
         r_plane = _align_to(ref, r, RED, max_shift)
         b_plane = _align_to(ref, b, BLUE, max_shift)
-        out_dtype = np.float32 if (r_plane.dtype == np.float32 or b_plane.dtype == np.float32) else r.dtype
-        g_plane = ref if out_dtype == np.float32 else g[..., GREEN]
-        return np.ascontiguousarray(np.stack((r_plane, g_plane, b_plane), axis=-1).astype(out_dtype, copy=False))
+        if np.float32 in (r_plane.dtype, b_plane.dtype):
+            return negpy_core.stack_channels(*(np.ascontiguousarray(p, dtype=np.float32) for p in (r_plane, ref, b_plane)))
     return negpy_core.pick_channels(*(np.ascontiguousarray(x, dtype=r.dtype) for x in (r, g, b)))
 
 

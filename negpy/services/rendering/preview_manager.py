@@ -1043,7 +1043,7 @@ class PreviewManager:
     ) -> Tuple[ImageBuffer, Dimensions, dict]:
         """Merge a narrowband R/G/B triplet into one linear preview: red channel from the
         red shot, green from green, blue from blue. The merged result is cached, so re-visiting
-        a triplet skips the green/blue decode and the phase-correlate align.
+        a triplet skips the green/blue decode and the align.
 
         Each exposure decodes neutral regardless of ``use_camera_wb``: only one raw channel
         of a narrowband exposure carries real signal, so a WB gain applied to it corrects

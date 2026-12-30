@@ -288,6 +288,26 @@ fn pick_channels<'py>(
     }
 }
 
+/// Three HxW float32 planes as one HxWx3 image.
+#[pyfunction]
+fn stack_channels<'py>(
+    py: Python<'py>,
+    r: PyReadonlyArrayDyn<'py, f32>,
+    g: PyReadonlyArrayDyn<'py, f32>,
+    b: PyReadonlyArrayDyn<'py, f32>,
+) -> PyResult<Bound<'py, PyArrayDyn<f32>>> {
+    let [h, w] = r.shape()[..] else {
+        return Err(PyValueError::new_err("stack_channels needs HxW arrays"));
+    };
+    if g.shape() != r.shape() || b.shape() != r.shape() {
+        return Err(PyValueError::new_err("needs arrays of one shape"));
+    }
+    let planes = [contiguous(&r)?, contiguous(&g)?, contiguous(&b)?];
+    filled(py, &[h, w, 3], "float32", |d| {
+        convert::stack_channels(planes, d)
+    })
+}
+
 /// Channel `c` of an HxWxC float32 image as a new HxW array.
 #[pyfunction]
 fn extract_channel<'py>(
@@ -476,6 +496,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(mean_channels, m)?)?;
     m.add_function(wrap_pyfunction!(pick_channels, m)?)?;
     m.add_function(wrap_pyfunction!(extract_channel, m)?)?;
+    m.add_function(wrap_pyfunction!(stack_channels, m)?)?;
     m.add_function(wrap_pyfunction!(multiply, m)?)?;
     m.add_function(wrap_pyfunction!(to_uint8, m)?)?;
     m.add_function(wrap_pyfunction!(to_uint16, m)?)?;

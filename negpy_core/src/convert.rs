@@ -230,6 +230,22 @@ pub fn pick_channels<T: Copy + Send + Sync>(sources: [&[T]; 3], dst: &mut [T]) {
         });
 }
 
+/// Three planes as one HxWx3 image.
+pub fn stack_channels([r, g, b]: [&[f32]; 3], dst: &mut [f32]) {
+    dst.par_chunks_mut(3 * BLOCK)
+        .zip(
+            r.par_chunks(BLOCK)
+                .zip(g.par_chunks(BLOCK))
+                .zip(b.par_chunks(BLOCK)),
+        )
+        .for_each(|(d, ((r, g), b))| {
+            let pixels = d.as_chunks_mut::<3>().0.iter_mut();
+            for (((p, &r), &g), &b) in pixels.zip(r).zip(g).zip(b) {
+                *p = [r, g, b];
+            }
+        });
+}
+
 /// Channel `c` of an image with `cn` channels, as a plane.
 pub fn extract_channel(src: &[f32], cn: usize, c: usize, dst: &mut [f32]) {
     dst.par_chunks_mut(BLOCK)
