@@ -212,7 +212,7 @@ class TestStageSkipParity(unittest.TestCase):
 
 @unittest.skipUnless(_gpu_available(), "GPU not available")
 class TestLocalMapCache(unittest.TestCase):
-    """The dodge/burn EV map is rasterised on the CPU and uploaded whole."""
+    """The masks are drawn on the CPU and uploaded as maps."""
 
     @classmethod
     def setUpClass(cls):
@@ -241,21 +241,13 @@ class TestLocalMapCache(unittest.TestCase):
         )
 
     def _count_rasterisations(self, fn):
-        import negpy.services.rendering.gpu_engine as ge
+        from unittest.mock import patch
 
-        calls = {"n": 0}
-        real = ge.compute_local_maps
+        import negpy_core
 
-        def spy(*a, **k):
-            calls["n"] += 1
-            return real(*a, **k)
-
-        ge.compute_local_maps = spy
-        try:
+        with patch.object(negpy_core, "draw_mask", wraps=negpy_core.draw_mask) as draw:
             fn()
-        finally:
-            ge.compute_local_maps = real
-        return calls["n"]
+        return draw.call_count
 
     def test_creative_drag_rasterises_once(self):
         def drag():
@@ -283,13 +275,38 @@ class TestLocalMapCache(unittest.TestCase):
         ref, _ = fresh.process_to_texture(self.img, graded, scale_factor=1.0, readback_metrics=False, source_hash="frame")
         np.testing.assert_array_equal(self.eng._readback_downsampled(tex), fresh._readback_downsampled(ref))
 
-    def test_mask_edit_rebuilds_the_map(self):
-        def move_mask():
-            self._render(self.cfg)
-            edited = replace(self.cfg.local, masks=(replace(self.mask, stops=-0.5),))
-            self._render(replace(self.cfg, local=edited))
+    def _edited(self, **mask):
+        return replace(self.cfg, local=replace(self.cfg.local, masks=(replace(self.mask, **mask),)))
 
-        self.assertEqual(self._count_rasterisations(move_mask), 2)
+    def test_mask_edit_rebuilds_the_map(self):
+        """A new value sums the drawn mask again; a new shape draws it again."""
+        for edit, drawn in ({"stops": -0.5}, 0), ({"grade": 0.0}, 0), ({"feather": 0.1}, 1), ({"invert": True}, 0):
+            with self.subTest(**edit):
+                edited = self._edited(**edit)
+                self._render(self.cfg)
+                self.assertEqual(self._count_rasterisations(lambda: self._render(edited)), drawn)
+                tex, _ = self.eng.process_to_texture(self.img, edited, scale_factor=1.0, readback_metrics=False, source_hash="frame")
+                fresh = self.GPUEngine()
+                self.addCleanup(fresh.destroy_all)
+                ref, _ = fresh.process_to_texture(self.img, edited, scale_factor=1.0, readback_metrics=False, source_hash="frame")
+                np.testing.assert_array_equal(self.eng._readback_downsampled(tex), fresh._readback_downsampled(ref))
+
+    def test_a_tiled_render_draws_an_unchanged_mask_once(self):
+        def tiled(cfg, preview=True):
+            return self.eng._process_tiled(self.img, cfg, 1.0, readback_metrics=False, memory_bounded=preview)[0]
+
+        tiled(self.cfg, preview=False)
+        self.assertIsNone(self.eng._tiled_local_maps, "an export keeps no masks")
+        self.eng.cleanup()
+
+        # The reference pass draws the masks at its own size.
+        self.assertEqual(self._count_rasterisations(lambda: tiled(self.cfg)), 2)
+        brighter = _sub(self._edited(stops=-0.5), "exposure", density=0.4)
+        out = []
+        self.assertEqual(self._count_rasterisations(lambda: out.append(tiled(brighter))), 0)
+        fresh = self.GPUEngine()
+        self.addCleanup(fresh.destroy_all)
+        np.testing.assert_array_equal(out[0], fresh._process_tiled(self.img, brighter, 1.0, readback_metrics=False)[0])
 
 
 @unittest.skipUnless(_gpu_available(), "GPU not available")

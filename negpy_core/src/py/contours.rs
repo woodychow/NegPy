@@ -50,7 +50,7 @@ fn find_external_contours<'py>(
     Ok((PyTuple::new(py, arrays)?, hier))
 }
 
-fn int_points(pts: &numpy::PyReadonlyArrayDyn<'_, i32>) -> PyResult<Vec<(i32, i32)>> {
+pub(super) fn int_points(pts: &numpy::PyReadonlyArrayDyn<'_, i32>) -> PyResult<Vec<(i32, i32)>> {
     let flat = pts
         .as_slice()
         .map_err(|_| PyValueError::new_err("points must be contiguous"))?;
@@ -123,97 +123,6 @@ fn fill_poly<'py>(
     numpy::PyArray1::from_vec(py, mask).reshape([h, w])
 }
 
-/// One mask for `local_maps`: ("fill", outline Nx2 int32, sigma) or ("ramp", (ax, ay, kx, ky))
-/// or ("empty",), then invert, plane (-1 for none), stops, grade, flash, then the filter's
-/// R, G, B stops.
-type MaskSpec<'py> = (
-    String,
-    Option<numpy::PyReadonlyArrayDyn<'py, i32>>,
-    (f64, f32, f32, f32, f32),
-    bool,
-    i64,
-    (f32, f32, f32),
-    [f32; 3],
-);
-
-fn local_mask(spec: MaskSpec<'_>, planes: usize) -> PyResult<crate::shapes::LocalMask> {
-    use crate::shapes::{LocalMask, MaskAlpha};
-    let (kind, outline, (sigma, ax, ay, kx, ky), invert, plane, (stops, grade, flash), filter) =
-        spec;
-    let alpha = match kind.as_str() {
-        "fill" => {
-            let pts = outline.ok_or_else(|| PyValueError::new_err("a fill needs its outline"))?;
-            let outline = int_points(&pts)?
-                .iter()
-                .map(|&(x, y)| (x as i64, y as i64))
-                .collect();
-            MaskAlpha::Fill { outline, sigma }
-        }
-        "ramp" => MaskAlpha::Ramp { ax, ay, kx, ky },
-        _ => MaskAlpha::Empty,
-    };
-    let plane = usize::try_from(plane).ok();
-    if plane.is_some_and(|k| 3 + k >= planes) {
-        return Err(PyValueError::new_err("plane out of range"));
-    }
-    if plane.is_none() && filter != [0.0; 3] && planes < 6 {
-        return Err(PyValueError::new_err("a filter needs its three planes"));
-    }
-    Ok(LocalMask {
-        alpha,
-        invert,
-        plane,
-        stops,
-        grade,
-        flash,
-        filter,
-    })
-}
-
-/// `rasterise` of one mask spec (as for `local_maps`) to an HxW float32 alpha.
-#[pyfunction]
-fn rasterise_mask<'py>(
-    py: Python<'py>,
-    shape: (usize, usize),
-    spec: MaskSpec<'py>,
-) -> PyResult<Bound<'py, numpy::PyArray2<f32>>> {
-    let (h, w) = shape;
-    let m = local_mask(spec, 4)?;
-    let mut alpha = vec![0f32; h * w];
-    super::detach(py, alpha.len(), || {
-        crate::shapes::rasterise(&m.alpha, (h, w), m.invert, &mut alpha)
-    })
-    .ok_or_else(|| PyValueError::new_err("invalid mask"))?;
-    numpy::PyArray1::from_vec(py, alpha).reshape([h, w])
-}
-
-/// `compute_local_maps`' HxWxP float32 planes from masks already in pixel space.
-#[pyfunction]
-fn local_maps<'py>(
-    py: Python<'py>,
-    shape: (usize, usize, usize),
-    masks: Vec<MaskSpec<'py>>,
-) -> PyResult<Bound<'py, numpy::PyArrayDyn<f32>>> {
-    use numpy::{PyArrayDyn, PyArrayMethods};
-    let (h, w, planes) = shape;
-    let specs = masks
-        .into_iter()
-        .map(|m| local_mask(m, planes))
-        .collect::<PyResult<Vec<_>>>()?;
-    let out = PyArrayDyn::<f32>::zeros(py, vec![h, w, planes], false);
-    {
-        let mut rw = out.readwrite();
-        let dst = rw
-            .as_slice_mut()
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
-        super::detach(py, dst.len(), || {
-            crate::shapes::local_maps(&specs, (h, w), planes, dst)
-        })
-        .ok_or_else(|| PyValueError::new_err("invalid mask"))?;
-    }
-    Ok(out)
-}
-
 /// Brush footprints drawn into one new uint8 mask: for each (points, radius, thickness),
 /// `cv2.polylines(mask, [pts], False, 1, thickness)` when there are two points or more, then
 /// `cv2.circle(mask, p, radius, 1, -1)` at every point.
@@ -233,23 +142,6 @@ fn stroke_cover<'py>(
         crate::shapes::stroke_cover(&mut mask, w, h, &v, *radius, *thickness);
     }
     numpy::PyArray1::from_vec(py, mask).reshape([h, w])
-}
-
-/// Whether two same-shape float32 alphas both exceed `threshold` at any pixel.
-#[pyfunction]
-fn alphas_overlap(
-    a: numpy::PyReadonlyArrayDyn<'_, f32>,
-    b: numpy::PyReadonlyArrayDyn<'_, f32>,
-    threshold: f32,
-) -> PyResult<bool> {
-    use numpy::PyUntypedArrayMethods;
-    if a.shape() != b.shape() {
-        return Err(PyValueError::new_err("alphas differ in shape"));
-    }
-    let (Ok(a), Ok(b)) = (a.as_slice(), b.as_slice()) else {
-        return Err(PyValueError::new_err("needs contiguous arrays"));
-    };
-    Ok(crate::shapes::alphas_overlap(a, b, threshold))
 }
 
 /// The overlay's zone outline: `cv2.findContours(img, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)`,
@@ -276,10 +168,7 @@ fn contour_outlines(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(contour_outlines, m)?)?;
-    m.add_function(wrap_pyfunction!(alphas_overlap, m)?)?;
     m.add_function(wrap_pyfunction!(stroke_cover, m)?)?;
-    m.add_function(wrap_pyfunction!(local_maps, m)?)?;
-    m.add_function(wrap_pyfunction!(rasterise_mask, m)?)?;
     m.add_function(wrap_pyfunction!(fill_poly, m)?)?;
     m.add_function(wrap_pyfunction!(find_external_contours, m)?)?;
     m.add_function(wrap_pyfunction!(min_area_rect, m)?)?;

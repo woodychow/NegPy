@@ -50,7 +50,7 @@ class GPUTexture:
         self.draw_lock = threading.Lock()
 
     def upload(self, data: np.ndarray) -> None:
-        """Transfers ndarray to VRAM."""
+        """Transfers an [h, w, channels] array to VRAM: RGB for an RGBA texture, else as many channels as the format."""
         gpu = GPUDevice.get()
         if not gpu.device:
             return
@@ -63,7 +63,7 @@ class GPUTexture:
         gpu.device.queue.write_texture(
             {"texture": self.texture},
             data,
-            {"bytes_per_row": data.shape[1] * 16, "rows_per_image": data.shape[0]},
+            {"bytes_per_row": data.shape[1] * data.shape[2] * 4, "rows_per_image": data.shape[0]},
             (data.shape[1], data.shape[0], 1),
         )
 

@@ -78,7 +78,7 @@ from negpy.features.sabattier.logic import SABATTIER_CONSTANTS, line_sigma_px
 from negpy.features.exposure.logic import black_density_rgb, diffusion_mix
 from negpy.features.exposure.print_lut import PrintLut, lut_black_luminance
 from negpy.features.exposure.placement import limited_mask_params
-from negpy.features.local.logic import compute_local_maps, has_filter_planes, limited_indices
+from negpy.features.local.logic import LocalMaps, has_filter_planes, map_channels
 from negpy.features.local.models import MAX_KEYED_MASKS
 from negpy.features.transparency.logic import (
     contrast_free_cmy,
@@ -532,13 +532,13 @@ class GPUEngine:
         self._scope_lut_ref: Optional[np.ndarray] = None
         self._buffers: Dict[str, GPUBuffer] = {}
         self._sampler: Optional[Any] = None
-        self._tex_cache: Dict[Tuple[int, int, int, str], GPUTexture] = {}
+        self._tex_cache: Dict[Tuple[int, int, int, str, str], GPUTexture] = {}
         # Print-stock LUTs by key, outside the pool: a stock's LUT outlives the frames that use it.
         self._lut_textures: Dict[str, Tuple[Any, GPUTexture]] = {}
         # By slot, one for each tile in flight (_submit_copy).
         self._tile_markers: Dict[int, Any] = {}
         self._exposure_lut: Optional[PrintLut] = None
-        self._tex_gen: Dict[Tuple[int, int, int, str], int] = {}
+        self._tex_gen: Dict[Tuple[int, int, int, str, str], int] = {}
         self._render_gen: int = 0
 
         self._uniform_names = [
@@ -627,8 +627,9 @@ class GPUEngine:
         self._uv_grid_cache: Optional[Tuple[Tuple, np.ndarray]] = None
         # Identity of the dodge/burn EV map currently sitting in the local_ev texture.
         self._local_ev_key: Optional[Tuple] = None
-        # (key, maps): mask raster, keyed without grade; grade only rescales plane 1 at upload.
-        self._local_maps_cache: Optional[Tuple[Tuple, Optional[np.ndarray]]] = None
+        # The drawn masks of the last frame and of the last tiled preview: the next takes the alphas it can.
+        self._local_maps: Optional[LocalMaps] = None
+        self._tiled_local_maps: Optional[LocalMaps] = None
         # The key of each, the plane or grid, and where it lies on the film.
         self._mask_plane: Optional[Tuple[Tuple, np.ndarray, float, tuple]] = None
         self._diffusion_grid: Optional[Tuple[Tuple, np.ndarray, tuple]] = None
@@ -700,19 +701,19 @@ class GPUEngine:
 
         return 9  # Nothing changed
 
-    def _get_intermediate_texture(self, w: int, h: int, usage: int, label: str) -> GPUTexture:
+    def _get_intermediate_texture(self, w: int, h: int, usage: int, label: str, format: str = "rgba32float") -> GPUTexture:
         """Retrieves or creates a texture from the pool.
 
-        Key is (w, h, usage, label). A 90°/270° rotation already swaps w and h
+        Key is (w, h, usage, label, format). A 90°/270° rotation already swaps w and h
         upstream (see w_rot/h_rot computation), so the key naturally changes
         with geometry — no extra geometry field needed.
 
         Invariant: callers must pass post-rotation dimensions. If rotation
         handling ever moves downstream of texture allocation, revisit this key.
         """
-        key = (w, h, usage, label)
+        key = (w, h, usage, label, format)
         if key not in self._tex_cache:
-            self._tex_cache[key] = GPUTexture(w, h, usage=usage)
+            self._tex_cache[key] = GPUTexture(w, h, format=format, usage=usage)
         self._tex_gen[key] = self._render_gen
         return self._tex_cache[key]
 
@@ -907,7 +908,7 @@ class GPUEngine:
         # Keep the cached meter readings when only the warps differ from the frame they came from.
         hold_meter: bool = False,
         vignette_full_crop: Optional[Tuple[float, float, float, float]] = None,
-        local_maps: Optional[np.ndarray] = None,
+        local_maps: Optional[LocalMaps] = None,
         analysis_source_hash: Optional[str] = None,
         cam_xyz: Optional[list] = None,
         camera_wb: Optional[list] = None,
@@ -938,9 +939,8 @@ class GPUEngine:
         """
         Executes the full pipeline, returning a GPU texture and associated metrics.
 
-        ``local_maps`` is the pre-rasterised compute_local_maps output
-        already in the post-geometry frame; tiled export passes a per-tile slice.
-        When None and masks are present, it is computed here from ``settings.local``.
+        ``local_maps`` holds the masks of the whole post-geometry frame, for a tile to read its part.
+        When None and masks are present, they are drawn here from ``settings.local``.
 
         ``contrast_mask_override`` is (plane, centre, printed frame in rotated pixels),
         built once per tiled export because a tile cannot see the pre-geometry source.
@@ -1533,40 +1533,20 @@ class GPUEngine:
                 wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
                 "contrast_mask",
             )
-        # The dodge/burn EV map feeds the exposure pass. A zero-initialized 1x1 dummy keeps
-        # the bind group valid when no masks are active (ev_scale.w gates it).
+        # The dodge/burn maps feed the exposure pass. A zero-initialized 1x1 dummy keeps the bind
+        # group valid without a map; ev_scale.w, key_meta.x and bw.w gate the three.
         local = printed_local(settings.process, settings.local)
         wants_ev_map = bool(local.masks)
-        if wants_ev_map:
-            tex_local_ev = self._get_intermediate_texture(
-                w_rot,
-                h_rot,
+        channels = map_channels(local) if wants_ev_map else (0, 0, 0)
+        tex_local_ev, tex_local_key, tex_local_filter = local_textures = [
+            self._get_intermediate_texture(
+                *((w_rot, h_rot) if n else (1, 1)),
                 wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
-                "local_ev",
+                label,
+                "r32float" if n == 1 else "rgba32float",
             )
-        else:
-            tex_local_ev = self._get_intermediate_texture(
-                1,
-                1,
-                wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
-                "local_ev",
-            )
-        # Tone-limited masks' shape alphas; the same 1x1 dummy when there is none (key_meta.x
-        # gates it).
-        n_limited = len(limited_indices(local))
-        key_size = (w_rot, h_rot) if n_limited else (1, 1)
-        tex_local_key = self._get_intermediate_texture(
-            *key_size,
-            wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
-            "local_key",
-        )
-        # The unlimited masks' filtration; the same dummy when none has any (bw.w gates it).
-        wants_filter = has_filter_planes(local)
-        tex_local_filter = self._get_intermediate_texture(
-            *((w_rot, h_rot) if wants_filter else (1, 1)),
-            wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_DST,
-            "local_filter",
-        )
+            for n, label in zip(channels, ("local_ev", "local_key", "local_filter"))
+        ]
         tex_toning = self._get_intermediate_texture(
             *finish_size,
             wgpu.TextureUsage.STORAGE_BINDING | wgpu.TextureUsage.TEXTURE_BINDING | wgpu.TextureUsage.COPY_SRC,
@@ -1618,41 +1598,28 @@ class GPUEngine:
                     orig_shape,
                     *map_size,
                 )
-                ev_key = (raster_key, None if window is None else (window.x, window.y, w_rot, h_rot))
-                if tiled_maps or self._local_ev_key != ev_key:
+                x0, y0 = global_offset if window is None else (window.x, window.y)
+                view = (y0, x0, h_rot, w_rot)
+                if tiled_maps or self._local_ev_key != (raster_key, view):
                     if local_maps is None:
-                        if self._local_maps_cache is not None and self._local_maps_cache[0] == raster_key:
-                            local_maps = self._local_maps_cache[1]
-                        else:
-                            local_maps = compute_local_maps(
-                                local,
-                                *map_size,
-                                orig_shape,
-                                rotation=map_geometry.rotation,
-                                fine_rotation=map_geometry.fine_rotation,
-                                flip_horizontal=map_geometry.flip_horizontal,
-                                flip_vertical=map_geometry.flip_vertical,
-                                distortion_k1=k1_eff,
-                                converge_v=map_geometry.converge_v,
-                                converge_h=map_geometry.converge_h,
-                            )
-                            self._local_maps_cache = (raster_key, local_maps)
-                        if local_maps is not None and window is not None:
-                            local_maps = local_maps[window.y : window.y + h_rot, window.x : window.x + w_rot]
-                    if local_maps is None:
-                        local_maps = np.zeros((h_rot, w_rot, 3), dtype=np.float32)
-                    ev_plane = local_maps[:, :, 0]
-                    # r = dodge/burn EV, g = the masks' flash, b = local grade ISO-R deltas (tone-limited
-                    # masks add their grade here). One texture, so neither map costs a bind slot.
-                    tex_local_ev.upload(np.dstack([ev_plane, local_maps[:, :, 2], local_maps[:, :, 1]]))
-                    if n_limited:
-                        planes = np.zeros((*ev_plane.shape, MAX_KEYED_MASKS), dtype=np.float32)
-                        planes[:, :, :n_limited] = local_maps[:, :, 3 : 3 + n_limited]
-                        tex_local_key.upload(planes)
-                    if wants_filter:
-                        tex_local_filter.upload(np.ascontiguousarray(local_maps[:, :, -3:]))
-                    # A tiled export passes a per-tile slice, which is not reusable.
-                    self._local_ev_key = None if tiled_maps else ev_key
+                        local_maps = self._local_maps = LocalMaps(
+                            local,
+                            *map_size,
+                            orig_shape,
+                            rotation=map_geometry.rotation,
+                            fine_rotation=map_geometry.fine_rotation,
+                            flip_horizontal=map_geometry.flip_horizontal,
+                            flip_vertical=map_geometry.flip_vertical,
+                            distortion_k1=k1_eff,
+                            converge_v=map_geometry.converge_v,
+                            converge_h=map_geometry.converge_h,
+                            previous=self._local_maps,
+                        )
+                    for tex, data in zip(local_textures, local_maps.textures(view)):
+                        if data is not None:
+                            tex.upload(data)
+                    # The tiles share their textures.
+                    self._local_ev_key = None if tiled_maps else (raster_key, view)
             # The transfer curve takes no dodge/burn map: local EV is a print-exposure
             # input, and this path replaces the print.
             curve = "exposure" if render_path(settings.process) is RenderPath.PRINT else "transfer"
@@ -2072,7 +2039,7 @@ class GPUEngine:
         out_w, out_h = (crop_w, crop_h) if tiling_mode else (tex_final.width, tex_final.height)
         small = out_w * out_h <= APP_CONFIG.preview_render_size**2
         if not tiling_mode and source_hash is not None and (small or displayed_moved):
-            slot_keys = [(out_w, out_h, out_usage, f"output_encoded_{i}") for i in (0, 1)]
+            slot_keys = [(out_w, out_h, out_usage, f"output_encoded_{i}", "rgba32float") for i in (0, 1)]
             shown = [displayed_output is not None and self._tex_cache.get(key) is displayed_output for key in slot_keys]
             slot = 1 if shown[0] else 0
             if shown[slot ^ 1]:
@@ -3408,15 +3375,14 @@ class GPUEngine:
         # that still carries barrel distortion.
         img_rot = apply_keystone(img_rot, settings.geometry.converge_v, settings.geometry.converge_h)
 
-        # Rasterise the dodge/burn EV map once at full post-geometry resolution; tiles
-        # slice it directly, like IR above.
+        # The masks are drawn once at full post-geometry resolution, and each tile reads its part.
         # ponytail: mask vertices are distortion-mapped so centres land right, but the
         # feathered falloff is not re-warped. Negligible unless a mask sits at the frame
         # edge under strong k1. Rasterise on a warped grid if that combination matters.
-        local_maps_rot: Optional[np.ndarray] = None
+        local_maps: Optional[LocalMaps] = None
         if settings.local.masks:
             h_rot_full, w_rot_full = img_rot.shape[:2]
-            local_maps_rot = compute_local_maps(
+            local_maps = LocalMaps(
                 printed_local(settings.process, settings.local),
                 h_rot_full,
                 w_rot_full,
@@ -3428,7 +3394,11 @@ class GPUEngine:
                 distortion_k1=k1_eff,
                 converge_v=settings.geometry.converge_v,
                 converge_h=settings.geometry.converge_h,
+                previous=self._tiled_local_maps,
             )
+        # Only the preview renders its frame again. An export would hold a frame's masks through the next one.
+        if memory_bounded:
+            self._tiled_local_maps = local_maps
 
         preview_scale = min(APP_CONFIG.preview_render_size, self._max_direct_edge()) / max(h, w)
         img_small = negpy_core.resize_linear(np.ascontiguousarray(img, dtype=np.float32), (int(w * preview_scale), int(h * preview_scale)))
@@ -3713,7 +3683,6 @@ class GPUEngine:
                 tw, th = min(tile_size, crop_w - tx), min(tile_size, crop_h - ty)
                 top, bottom, left, right = windows[ty, tx]
                 iy1, iy2, ix1, ix2 = inputs[ty, tx]
-                maps_tile = np.ascontiguousarray(local_maps_rot[iy1:iy2, ix1:ix2]) if local_maps_rot is not None else None
                 ox, oy = x1 + tx - ix1, y1 + ty - iy1
                 shapes = tile_shapes((ty, tx))
                 if low_vram and pooled and pooled[0] != shapes[0]:
@@ -3739,7 +3708,7 @@ class GPUEngine:
                     clahe_cdf_override=global_cdfs,
                     apply_layout=False,
                     vignette_full_crop=(crop_w, crop_h, tx - ox, ty - oy),
-                    local_maps=maps_tile,
+                    local_maps=local_maps,
                     cam_xyz=cam_xyz,
                     camera_wb=camera_wb,
                     contrast_mask_override=global_mask,
@@ -3797,7 +3766,7 @@ class GPUEngine:
         self._uv_grid_cache = None
         # The stage textures a resume would paint onto are gone, local_ev included, so the
         # next frame must re-upload and start from stage 0.
-        self._local_maps_cache = None
+        self._local_maps = self._tiled_local_maps = None
         self._film_planes.clear()
         if collect:
             gc.collect()

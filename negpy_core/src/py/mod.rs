@@ -21,6 +21,7 @@ pub mod jpeg;
 pub mod lab;
 pub mod lens;
 pub mod loaders;
+pub mod masks;
 pub mod meter;
 pub mod morph;
 pub mod phase;

@@ -1,5 +1,5 @@
 import math
-from typing import List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import negpy_core
 import numpy as np
@@ -15,6 +15,8 @@ _OVERLAP_GRID = 96
 _OVERLAP_ALPHA = 0.25
 
 Point = Tuple[float, float]
+# (y, x, height, width) in pixels of the drawn frame.
+Window = Tuple[int, int, int, int]
 
 
 def min_points(shape: MaskShape) -> int:
@@ -42,8 +44,8 @@ def outline_points(shape: MaskShape, pts: Sequence[Point]) -> List[Point]:
 
 
 def _mask_spec(shape: MaskShape, pts: Sequence[Point], h: int, w: int, feather_sigma: float) -> tuple:
-    """The alpha half of a negpy_core mask spec: ("fill", outline px, (sigma, ...)) or a gradient's
-    card-edge ramp, 1 at the first point and 0 at the second, constant beyond each."""
+    """What negpy_core.draw_mask takes: ("fill", outline px, (sigma, ...)) or a gradient's card-edge
+    ramp, 1 at the first point and 0 at the second, constant beyond each."""
     if shape == MaskShape.GRADIENT:
         (a, b) = pts[0], pts[1]
         ax, ay = a[0] * w, a[1] * h
@@ -69,8 +71,8 @@ def rasterise(
     `feather_sigma` is a Gaussian sigma in pixels on the hard fill, over a kernel of about 3
     sigma. A gradient ignores it, because the distance between its two points sets the softness.
     """
-    kind, outline, params = _mask_spec(shape, pts, h, w, feather_sigma)
-    return negpy_core.rasterise_mask((h, w), (kind, outline, params, bool(invert), -1, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)))
+    alpha = negpy_core.draw_mask((h, w), *_mask_spec(shape, pts, h, w, feather_sigma))
+    return negpy_core.local_maps((0, 0, h, w), 1, [(alpha, bool(invert), [(0, 1.0)])])[:, :, 0]
 
 
 def _tinted_area(mask, grid: int) -> np.ndarray | None:
@@ -104,54 +106,88 @@ def overlapping_masks(config: LocalAdjustmentsConfig, index: int, grid: int = _O
     return frozenset(hits)
 
 
-def compute_local_maps(
-    config: LocalAdjustmentsConfig,
-    h: int,
-    w: int,
-    orig_shape: Tuple[int, int],
-    rotation: int = 0,
-    fine_rotation: float = 0.0,
-    flip_horizontal: bool = False,
-    flip_vertical: bool = False,
-    distortion_k1: float = 0.0,
-    converge_v: float = 0.0,
-    converge_h: float = 0.0,
-) -> np.ndarray:
+class LocalMaps:
+    """The active masks of one (h, w) frame, each drawn once and summed over any window of it. An alpha that
+    `previous` drew the same is taken from there."""
+
+    def __init__(
+        self,
+        config: LocalAdjustmentsConfig,
+        h: int,
+        w: int,
+        orig_shape: Tuple[int, int],
+        rotation: int = 0,
+        fine_rotation: float = 0.0,
+        flip_horizontal: bool = False,
+        flip_vertical: bool = False,
+        distortion_k1: float = 0.0,
+        converge_v: float = 0.0,
+        converge_h: float = 0.0,
+        previous: Optional["LocalMaps"] = None,
+    ) -> None:
+        self.size = (h, w)
+        self.channels = map_channels(config)
+        limited = limited_indices(config)
+        self._alphas: Dict[tuple, Any] = {}
+        self._limited: List[Tuple[Any, LocalMask]] = []
+        self._unlimited: List[Tuple[Any, LocalMask]] = []
+        short_side = float(min(h, w))
+        for i, mask in enumerate(config.masks):
+            if not mask.enabled or len(mask.vertices) < min_points(mask.shape):
+                continue
+            transformed = [
+                map_coords_to_geometry(
+                    rx,
+                    ry,
+                    orig_shape,
+                    rotation,
+                    fine_rotation,
+                    flip_horizontal,
+                    flip_vertical,
+                    distortion_k1=distortion_k1,
+                    converge_v=converge_v,
+                    converge_h=converge_h,
+                )
+                for rx, ry in mask.vertices
+            ]
+            kind, outline, params = _mask_spec(mask.shape, transformed, h, w, mask.feather * short_side)
+            key = (h, w, kind, None if outline is None else outline.tobytes(), params)
+            alpha = self._alphas.get(key) or (previous._alphas.get(key) if previous else None)
+            self._alphas[key] = alpha or negpy_core.draw_mask((h, w), kind, outline, params)
+            (self._limited if i in limited else self._unlimited).append((self._alphas[key], mask))
+
+    def planes(self) -> np.ndarray:
+        """`compute_local_maps` of the whole frame."""
+        n = 3 + len(self._limited) + (3 if self.channels[2] else 0)
+        weights = [(alpha, m, 0, (m.stops, m.grade, m.flash)) for alpha, m in self._unlimited]
+        weights += [(alpha, m, 3 + k, (1.0,)) for k, (alpha, m) in enumerate(self._limited)]
+        weights += [(alpha, m, n - 3, filter_stops(m)) for alpha, m in self._unlimited]
+        return _sum_masks((0, 0, *self.size), n, weights)
+
+    def textures(self, window: Window) -> List[Optional[np.ndarray]]:
+        """The exposure shader's maps, with `map_channels` floats a pixel: the unlimited masks' stops, flash
+        and grade, the limited masks' alphas, the unlimited masks' filtration."""
+        weights = (
+            [(alpha, m, 0, (m.stops, m.flash, m.grade)) for alpha, m in self._unlimited],
+            [(alpha, m, k, (1.0,)) for k, (alpha, m) in enumerate(self._limited)],
+            [(alpha, m, 0, filter_stops(m)) for alpha, m in self._unlimited],
+        )
+        return [_sum_masks(window, n, w) if n else None for n, w in zip(self.channels, weights)]
+
+
+def _sum_masks(window: Window, planes: int, weights: Sequence[Tuple[Any, LocalMask, int, Sequence[float]]]) -> np.ndarray:
+    """The window as [h, w, planes]. A weight is an alpha, its mask, and what a full alpha adds to the plane named
+    and to those after it."""
+    masks = [(alpha, m.invert, [(p, float(v)) for p, v in enumerate(values, first) if v]) for alpha, m, first, values in weights]
+    return negpy_core.local_maps(window, planes, [m for m in masks if m[2]])
+
+
+def compute_local_maps(config: LocalAdjustmentsConfig, h: int, w: int, orig_shape: Tuple[int, int], **geometry) -> np.ndarray:
     """Per-pixel dodge/burn maps [h, w, 3 + K] float32, plus 3 with `has_filter_planes`. Planes 0-2 sum the unlimited
     masks' value x feathered alpha: stops (positive = burn), grade delta in ISO-R points, flash fraction; the last 3
     sum `filter_stops`. Plane 3 + k is the alpha of the k-th of `limited_masks`, which cannot be pre-summed because
-    its weight depends on tone."""
-    limited = limited_indices(config)
-    planes = 3 + len(limited) + (3 if has_filter_planes(config) else 0)
-    if not config.masks:
-        return np.zeros((h, w, planes), dtype=np.float32)
-
-    short_side = float(min(h, w))
-    specs = []
-    for i, mask in enumerate(config.masks):
-        if not mask.enabled or len(mask.vertices) < min_points(mask.shape):
-            continue
-
-        transformed = [
-            map_coords_to_geometry(
-                rx,
-                ry,
-                orig_shape,
-                rotation,
-                fine_rotation,
-                flip_horizontal,
-                flip_vertical,
-                distortion_k1=distortion_k1,
-                converge_v=converge_v,
-                converge_h=converge_h,
-            )
-            for rx, ry in mask.vertices
-        ]
-        kind, outline, params = _mask_spec(mask.shape, transformed, h, w, mask.feather * short_side)
-        plane = limited.index(i) if i in limited else -1
-        values = (float(mask.stops), float(mask.grade), float(mask.flash))
-        specs.append((kind, outline, params, bool(mask.invert), plane, values, filter_stops(mask) if plane < 0 else (0.0, 0.0, 0.0)))
-    return negpy_core.local_maps((h, w, planes), specs)
+    its weight depends on tone. `geometry` is that of `LocalMaps`."""
+    return LocalMaps(config, h, w, orig_shape, **geometry).planes()
 
 
 def filter_stops(mask: LocalMask) -> Tuple[float, float, float]:
@@ -159,6 +195,14 @@ def filter_stops(mask: LocalMask) -> Tuple[float, float, float]:
     and one value filters as much as the same value of the frame's (filtration_offsets)."""
     per_unit = float(EXPOSURE_CONSTANTS["cmy_max_density"]) / math.log10(2.0)
     return (mask.cyan * per_unit, mask.magenta * per_unit, mask.yellow * per_unit)
+
+
+def map_channels(config: LocalAdjustmentsConfig) -> Tuple[int, int, int]:
+    """Floats a pixel in each map of `LocalMaps.textures`: 0 for a map the shader skips, 1 where only its first
+    channel can differ from 0, else 4."""
+    limited = limited_indices(config)
+    graded = any(m.enabled and (m.flash or m.grade) and i not in limited for i, m in enumerate(config.masks))
+    return (4 if graded else 1, (0, 1, 4)[min(len(limited), 2)], 4 if has_filter_planes(config) else 0)
 
 
 def has_filter_planes(config: LocalAdjustmentsConfig) -> bool:

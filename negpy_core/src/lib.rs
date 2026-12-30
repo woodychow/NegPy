@@ -28,6 +28,7 @@ pub mod lens;
 pub mod loaders;
 pub mod lsd;
 pub mod markesteijn;
+pub mod masks;
 pub mod mathf;
 pub mod median;
 pub mod memo;
@@ -76,6 +77,7 @@ fn negpy_core(m: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> 
     py::resize::register(m)?;
     py::filter::register(m)?;
     py::morph::register(m)?;
+    py::masks::register(m)?;
     py::loaders::register(m)?;
     py::ahd::register(m)?;
     py::process::register(m)?;

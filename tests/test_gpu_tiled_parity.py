@@ -125,6 +125,14 @@ class TestGpuTiledParity(unittest.TestCase):
         self._assert_changes_export(settings, "The dodge/burn mask did nothing to the tiled export")
         self._assert_parity(settings, "Tiled export placed the dodge/burn mask on an uncorrected frame")
 
+    def test_tiled_applies_a_feathered_lasso_across_the_seam(self):
+        base = _base()
+        lasso = LocalMask(vertices=((0.7, 0.2), (0.95, 0.3), (0.93, 0.8), (0.75, 0.7)), feather=0.15, stops=2.0)
+        settings = replace(base, local=LocalAdjustmentsConfig(masks=(lasso,)))
+        self._assert_changes_export(settings, "The lasso did nothing to the tiled export")
+        tiled, direct = self._tiled(settings), self._direct(settings)
+        self.assertLess(float(np.abs(tiled - direct).mean(axis=(0, 2)).max()), 0.002)
+
     def test_tiled_applies_a_tone_limited_mask(self):
         base = _base()
         mask = LocalMask(

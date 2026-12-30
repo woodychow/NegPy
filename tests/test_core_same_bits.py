@@ -57,6 +57,14 @@ def _healed():
     return np.concatenate([out.ravel(), big[::8, ::8].ravel()])
 
 
+def _masks():
+    """A window of a wide feather and an inverted ramp, in three planes."""
+    outline = np.array([[-8, 20], [150, 30], [180, 120], [40, 150]], np.int32)
+    soft = negpy_core.draw_mask((200, 260), "fill", outline, (52.0, 0.0, 0.0, 0.0, 0.0))
+    ramp = negpy_core.draw_mask((200, 260), "ramp", None, (0.0, 30.0, 40.0, 0.004, 0.003))
+    return negpy_core.local_maps((11, 23, 180, 211), 3, [(soft, False, [(0, 1.3), (2, -0.35)]), (ramp, True, [(1, 0.7), (2, 0.2)])])
+
+
 _LAB = (_IMG3 * np.array([100.0, 160.0, 160.0], np.float32) - np.array([0.0, 80.0, 80.0], np.float32)).astype(np.float32)
 
 _MOSAIC = (np.random.default_rng(7).random((181, 277)) ** 3 * 65535).astype(np.uint16)
@@ -206,6 +214,7 @@ _CASES = {
     ),
     "remap_radial": lambda: negpy_core.remap_radial(_IMG3, (65.0, 48.0), 0.93, -0.05, 1.0 / 6600.0),
     "heal_strokes": lambda: _healed(),
+    "local_maps": lambda: _masks(),
     "warp_affine_radial": lambda: negpy_core.warp_affine_radial(
         _IMG3, np.array([[0.998, 0.061, 7.1], [-0.061, 0.998, 4.2]]), (150, 112), 0.023
     ),
@@ -275,6 +284,7 @@ _HASHES = {
     "uv_grid_fine_rotation": "9a648b4385ec386b2d190169b4ee3619d9b9ac54f8bb7cf4903f7f94b99fa762",
     "remap_radial": "a23f3b21f15cb5d9db26cc532ec920dc8b194d73515a786d9febc93ae17370e0",
     "heal_strokes": "a97f9c172004aa3ee046eb5470c6d9e5490d0141f5ad3d54b340ba9ec68fa6c4",
+    "local_maps": "1321e2d2a3113309059d9fca99eca28155bce5b7308072fca3fe59b0035ff183",
     "warp_affine_radial": "81cd074c4f4caf46a373e5cb893c7ed455a866b8fb6f389541f214df796e1a3f",
 }
 

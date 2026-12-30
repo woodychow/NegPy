@@ -1,11 +1,13 @@
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
+import negpy_core
 import numpy as np
 
 from negpy.domain.models import WorkspaceConfig
 from negpy.features.geometry.logic import smooth_polyline
-from negpy.features.local.logic import compute_local_maps
+from negpy.features.local.logic import LocalMaps, compute_local_maps
 from negpy.features.local.models import LocalAdjustmentsConfig, LocalMask, MaskKey, MaskShape
 
 
@@ -246,6 +248,60 @@ class TestLimitedPlanes(unittest.TestCase):
         maps = compute_local_maps(cfg, 100, 100, (100, 100))
         self.assertAlmostEqual(float(maps[50, 65, 2]), 0.3, places=5)
         self.assertEqual(float(maps[50, 15, 2]), 0.0)  # a tone-limited mask carries no flash
+
+
+class TestLocalMaps(unittest.TestCase):
+    """What the GPU reads: windows of masks that are drawn once."""
+
+    SQUARE = _center_square_mask(1.0, feather=0.15)
+    CARD = LocalMask(vertices=((0.2, 0.1), (0.8, 0.6)), stops=-0.5, shape=MaskShape.GRADIENT, invert=True)
+
+    def _maps(self, *masks: LocalMask, **kw) -> LocalMaps:
+        return LocalMaps(LocalAdjustmentsConfig(masks=masks), 300, 260, (300, 260), **kw)
+
+    def test_the_textures_hold_the_planes_of_their_window(self) -> None:
+        light, dark = replace(self.SQUARE, key=MaskKey.HIGHLIGHTS), replace(self.CARD, key=MaskKey.SHADOWS)
+        y, x, h, w = window = (31, 17, 200, 151)
+        for masks, channels in (
+            ((self.SQUARE, self.CARD), (1, 0, 0)),
+            ((self.SQUARE, replace(self.CARD, flash=0.4)), (4, 0, 0)),
+            ((replace(self.SQUARE, grade=-20.0), light), (4, 1, 0)),
+            ((light, self.CARD, dark), (1, 4, 0)),
+            ((replace(self.SQUARE, magenta=0.3), light, dark), (1, 4, 4)),
+        ):
+            with self.subTest(channels=channels):
+                maps = self._maps(*masks)
+                planes = maps.planes()[y : y + h, x : x + w]
+                limited = channels[1] and planes.shape[2] - 3 - (3 if channels[2] else 0)
+                want = planes[:, :, [0, 2, 1]], planes[:, :, 3 : 3 + limited], planes[:, :, -3:]
+                for got, n, plane in zip(maps.textures(window), channels, want):
+                    if not n:
+                        self.assertIsNone(got)
+                        continue
+                    self.assertEqual(got.shape, (h, w, n))
+                    for k in range(max(n, plane.shape[2])):
+                        a = got[:, :, k] if k < n else 0.0
+                        np.testing.assert_array_equal(a, plane[:, :, k] if k < plane.shape[2] else 0.0)
+
+    def test_only_a_changed_shape_is_drawn_again(self) -> None:
+        maps = self._maps(self.SQUARE, self.CARD)
+        for masks, size, drawn in (
+            ((replace(self.CARD, stops=1.0, grade=9.0), replace(self.SQUARE, invert=True, cyan=0.2)), {}, 0),
+            ((replace(self.SQUARE, feather=0.05), self.CARD), {}, 1),
+            ((self.SQUARE, self.CARD), {"flip_vertical": True}, 2),
+        ):
+            with patch.object(negpy_core, "draw_mask", wraps=negpy_core.draw_mask) as draw:
+                again = self._maps(*masks, previous=maps, **size)
+            self.assertEqual(draw.call_count, drawn)
+            np.testing.assert_array_equal(again.planes(), self._maps(*masks, **size).planes())
+
+    def test_a_mask_of_another_frame_size_is_not_reused(self) -> None:
+        """Half as wide in a frame twice as wide, it has the same outline in pixels."""
+        half = replace(self.SQUARE, vertices=tuple((x / 2, y) for x, y in self.SQUARE.vertices))
+        square = LocalMaps(LocalAdjustmentsConfig(masks=(self.SQUARE,)), 200, 200, (200, 200))
+        config = LocalAdjustmentsConfig(masks=(half,))
+        wide = LocalMaps(config, 200, 400, (200, 400), previous=square)
+        np.testing.assert_array_equal(wide.planes(), compute_local_maps(config, 200, 400, (200, 400)))
 
 
 class TestLocalSerialization(unittest.TestCase):
