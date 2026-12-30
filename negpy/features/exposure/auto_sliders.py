@@ -18,7 +18,7 @@ from negpy.features.exposure.logic import (
     grade_to_slope,
     slope_to_grade,
 )
-from negpy.features.exposure.models import EXPOSURE_CONSTANTS, TONE_VERSION, ExposureConfig
+from negpy.features.exposure.models import EXPOSURE_CONSTANTS, ExposureConfig
 from negpy.features.exposure.papers import effective_constants, effective_paper_profile, slope_gain
 
 # The offsets at which the meter alone decides.
@@ -69,7 +69,7 @@ def print_shown_values(
     if slope is not None:
         shown["grade"] = slope_to_grade(slope, metrics["norm_density_range"], slope_gain(_paper(exposure, process_mode)[0]))
     if exposure.auto_normalize_contrast and metrics.get("highlight_point") is not None:
-        if exposure.tone_version >= TONE_VERSION:
+        if exposure.tone_version > 1:
             if "highlight_hold" in fields:
                 shown["highlight_hold"] = auto_highlight_from_metrics(exposure, process_mode, metrics)
         elif "highlight_density" in fields:  # version 1 burns in the slider's own zone

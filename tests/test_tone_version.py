@@ -57,19 +57,20 @@ def test_an_edit_saved_without_a_version_keeps_the_first(tmp_path):
 
     repo = StorageRepository(str(tmp_path / "edits.db"), str(tmp_path / "settings.db"))
     repo.initialize()
-    for version in (1, TONE_VERSION):
+    for version in range(1, TONE_VERSION + 1):
         repo.save_file_settings("h", _on(version))
         assert repo.load_file_settings("h").exposure.tone_version == version
 
 
 @pytest.mark.parametrize("paper", ["neutral", "pakon"])
-def test_only_the_first_version_overrides_the_constants(paper):
-    current = effective_constants(effective_paper_profile(paper, ProcessMode.C41))
-    first = effective_constants(effective_paper_profile(paper, ProcessMode.C41, 1))
-    assert {k for k in current if current[k] != first[k]} == {"assumed_anchor", "highlight_hold_zone_offset"}
-    assert first["assumed_anchor"] == 0.46
-    assert first["highlight_hold_zone_offset"] == first["zone_density_highlight_offset"]
+def test_an_older_version_keeps_its_own_constants(paper):
+    keys = ("assumed_anchor", "highlight_hold_max", "highlight_hold_zone_offset")
+    current, first, second = (effective_constants(effective_paper_profile(paper, ProcessMode.C41, v)) for v in (TONE_VERSION, 1, 2))
+    for older, values in ((first, (0.46, 0.5, first["zone_density_highlight_offset"])), (second, (0.55, 0.5, -0.85))):
+        assert {k for k in current if current[k] != older[k]} == set(keys)
+        assert tuple(older[k] for k in keys) == values
     assert print_constants() is EXPOSURE_CONSTANTS
+    assert print_constants(0) == print_constants(1)
 
 
 def test_a_paste_brings_the_version_with_the_brightness():
@@ -89,9 +90,9 @@ def test_settings_carried_to_a_new_photo_leave_it_on_the_current_version():
 def test_a_preset_prints_as_it_did_when_it_was_saved():
     rows = _rows("Print Density")
     assert apply_selected_fields(preset_config({"density": 1.2}), WorkspaceConfig(), rows).exposure.tone_version == 1
-    for version in (1, TONE_VERSION):
+    for version, other in ((1, TONE_VERSION), (2, TONE_VERSION), (TONE_VERSION, 1)):
         saved = selected_flat_dict(_on(version, density=1.2), rows)
-        assert apply_selected_fields(preset_config(saved), _on(3 - version), rows).exposure.tone_version == version
+        assert apply_selected_fields(preset_config(saved), _on(other), rows).exposure.tone_version == version
     assert "tone_version" not in selected_flat_dict(_on(1), _rows("Saturation"))
 
 
@@ -128,7 +129,10 @@ def test_history_names_a_reset_that_only_changes_the_version():
     assert history_step_label(_on(1), _on(TONE_VERSION)) == ("Tone", "")
 
 
-def test_an_old_edit_keeps_its_thumbnail_and_a_new_photo_does_not():
+def test_an_old_edit_keeps_its_thumbnail_and_a_new_photo_does_not(monkeypatch):
+    # The render version 0.72.0 had. A later one renders every thumbnail again by itself.
+    monkeypatch.setattr("negpy.services.assets.thumbnail_fingerprint.THUMBNAIL_RENDER_VERSION", 51)
+
     def mark(config: WorkspaceConfig) -> str:
         return thumbnail_fingerprint(config, workspace_color_space="Adobe RGB", input_icc_path=None)
 
@@ -145,7 +149,7 @@ def _bright_frame() -> np.ndarray:
     return np.stack([10 ** -(b + g * np.log10(scene / 0.002)) for b, g in ((0.25, 0.62), (0.6, 0.66), (0.85, 0.70))], -1).astype(np.float32)
 
 
-@pytest.mark.parametrize("version", [1, TONE_VERSION])
+@pytest.mark.parametrize("version", range(1, TONE_VERSION + 1))
 def test_a_baked_frame_prints_as_the_automatic_one(version):
     img, engine = _bright_frame(), DarkroomEngine()
     cfg = _on(version, highlight_density=0.1, cast_removal_strength=0.0)

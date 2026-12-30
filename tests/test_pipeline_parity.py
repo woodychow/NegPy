@@ -343,7 +343,7 @@ class TestExposureParity:
         exposure = ExposureConfig(auto_exposure=True, auto_normalize_contrast=True, grade=50.0)
         self._hold_matches(exposure, auto_shadow_from_metrics, "shadow_hold_strength", 0.05)
 
-    @pytest.mark.parametrize("tone_version", [1, 2])
+    @pytest.mark.parametrize("tone_version", [1, 2, 3])
     def test_highlight_hold_burn_matches(self, tone_version):
         from negpy.features.exposure.logic import auto_highlight_from_metrics
 
@@ -369,9 +369,10 @@ class TestExposureParity:
             assert ctx.metrics["tone_version"] == m["tone_version"] == tone_version
             return ctx.metrics["metered_anchor"], m["metered_anchor"]
 
-        for current, first in zip(anchors(2), anchors(1)):
-            # A partial pull leaves 80% of the distance between the two reference tones.
-            assert current - first == pytest.approx(0.8 * (0.55 - 0.46), abs=1e-6)
+        for first, second, current in zip(anchors(1), anchors(2), anchors(3)):
+            # A partial pull leaves 80% of the distance between two reference tones.
+            assert second - first == pytest.approx(0.8 * (0.55 - 0.46), abs=1e-6)
+            assert current - first == pytest.approx(0.8 * (0.58 - 0.46), abs=1e-6)
 
     def test_paper_profile_ra4(self):
         # A non-default RA4 profile changes per-channel slopes, tint, and the

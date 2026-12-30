@@ -61,7 +61,7 @@ def retuned_target():
     apply_targets(DEFAULT_TARGETS)
 
 
-@pytest.mark.parametrize("tone_version", [1, 2])
+@pytest.mark.parametrize("tone_version", [1, 2, 3])
 @pytest.mark.parametrize("shadow_point", [None, 0.93, 0.99])
 def test_shown_values_are_what_prints(shadow_point, tone_version):
     metrics = _metrics(shadow_point=shadow_point)
@@ -92,7 +92,7 @@ def test_shown_values_follow_the_meter():
 
 
 @pytest.mark.parametrize("field", ["density", "grade", "shadow_density", "highlight_density"])
-@pytest.mark.parametrize("tone_version", [1, 2])
+@pytest.mark.parametrize("tone_version", [1, 2, 3])
 def test_stored_value_inverts_shown(field, tone_version):
     metrics = _metrics()
     exposure = _edited(tone_version=tone_version)
@@ -240,12 +240,12 @@ def test_stored_grade_inverts_shown_under_the_shadow_reach_floor(stored):
 
 
 @pytest.mark.parametrize("process_mode", [ProcessMode.C41, ProcessMode.E6])
-@pytest.mark.parametrize("tone_version", [1, 2])
+@pytest.mark.parametrize("tone_version", [1, 2, 3])
 def test_the_values_of_some_sliders_are_those_of_all(process_mode, tone_version):
     config = WorkspaceConfig(exposure=_edited(tone_version=tone_version))
     config = replace(config, process=replace(config.process, process_mode=process_mode))
     shown = shown_values(config, _metrics())
-    own_zone = tone_version == 2 and process_mode == ProcessMode.C41
+    own_zone = tone_version > 1 and process_mode == ProcessMode.C41
     assert set(shown) == {"density", "grade", "shadow_density", "highlight_hold" if own_zone else "highlight_density"}
     for field, value in shown.items():
         assert shown_values(config, _metrics(), (field,)) == {field: value}

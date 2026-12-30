@@ -20,6 +20,35 @@ _POINTS = [(0, 0), (8, 8), (20, 30), (32, 32), (50, 50), (60, 10)]
 # dye_separation 1.0).
 _GOLDEN = {
     "default": [
+        (0.048037, 0.985949, 0.982311),
+        (0.048700, 0.984265, 0.985013),
+        (0.328385, 0.317442, 0.314513),
+        (0.217554, 0.223824, 0.222255),
+        (0.048572, 0.046925, 0.982365),
+        (0.981445, 0.984801, 0.048244),
+    ],
+    "expo_dark": [
+        (0.438095, 0.990515, 0.990350),
+        (0.440894, 0.990439, 0.990473),
+        (0.821972, 0.815981, 0.814386),
+        (0.762350, 0.765942, 0.765058),
+        (0.440366, 0.433362, 0.990352),
+        (0.990310, 0.990463, 0.438979),
+    ],
+    "expo_cmy": [
+        (0.029943, 0.987719, 0.965262),
+        (0.030307, 0.986652, 0.973150),
+        (0.251396, 0.374775, 0.199908),
+        (0.162810, 0.268237, 0.135524),
+        (0.030233, 0.064700, 0.965417),
+        (0.972543, 0.986992, 0.023487),
+    ],
+}
+
+
+# The same frames as an edit of an older tone version prints them.
+_GOLDEN_TONE_2 = {
+    "default": [
         (0.051273, 0.984487, 0.979249),
         (0.051931, 0.982035, 0.983118),
         (0.306307, 0.296734, 0.294169),
@@ -45,8 +74,6 @@ _GOLDEN = {
     ],
 }
 
-
-# The same frames as an edit from before the automatic tone was retuned prints them.
 _GOLDEN_TONE_1 = {
     "default": [
         (0.041789, 0.967266, 0.952123),
@@ -105,7 +132,7 @@ def _base_settings() -> WorkspaceConfig:
     )
 
 
-@pytest.mark.parametrize("tone_version, golden", [(1, _GOLDEN_TONE_1), (2, _GOLDEN)])
+@pytest.mark.parametrize("tone_version, golden", [(1, _GOLDEN_TONE_1), (2, _GOLDEN_TONE_2), (3, _GOLDEN)])
 def test_full_engine_output_preserved_after_relocation(tone_version, golden):
     base = _base_settings()
     configs = {

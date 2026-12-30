@@ -141,7 +141,7 @@ class TestAppController(unittest.TestCase):
     def test_a_frame_moved_to_another_tone_version_is_metered_again_for_a_bake(self):
         f = {"hash": "b", "path": "/tmp/b.jpg"}
         cfg = self.controller.state.config
-        for kept, measured in ((1, 1), (2, 0), (None, 0)):
+        for kept, measured in ((1, 1), (2, 1), (cfg.exposure.tone_version, 0), (None, 0)):
             self.controller.state.auto_meters = {"b": {**self._bake_meters(), "tone_version": kept}}
             with patch.object(self.controller, "_meter_file", return_value=self._bake_meters()) as meter:
                 self.controller._frame_meters(f, cfg)

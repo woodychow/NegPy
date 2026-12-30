@@ -36,7 +36,7 @@ class BwFilter(StrEnum):
 
 # How a new edit prints its automatic tone. A saved edit keeps the version it was made with, so a
 # retune never moves a finished print (print_constants).
-TONE_VERSION = 2
+TONE_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -160,7 +160,7 @@ EXPOSURE_CONSTANTS: Dict[str, Any] = {
     # Normalized midtone of a typical negative in [0,1] log space: the reference tone with Auto
     # Density off, and the center it pulls toward. Only the typical reading works here: any other
     # value leaves (1 - anchor_meter_strength) of the difference in every print.
-    "assumed_anchor": 0.55,
+    "assumed_anchor": 0.58,
     # ISO R bounds: hardest and softest grade allowed.
     "iso_r_min": 50.0,
     "iso_r_max": 180.0,
@@ -288,11 +288,12 @@ EXPOSURE_CONSTANTS: Dict[str, Any] = {
     # highlight_hold_max. 0 = off.
     "highlight_hold_percentile": 2.0,
     "highlight_hold_density": 0.10,
-    "highlight_hold_max": 0.5,
-    # Center of the hold's own zone, from reference_print_density: just past paper white, with
-    # zone_density_sharpness. A burn takes contrast where its weight falls, so centered in the
-    # Zone Density highlight zone it flattened the light midtones.
-    "highlight_hold_zone_offset": -0.85,
+    "highlight_hold_max": 0.65,
+    # Center of the hold's own zone, from reference_print_density: past paper white, with
+    # zone_density_sharpness. A burn takes contrast where its weight falls, so any nearer it
+    # flattens the light midtones. The farther out, the less weight at paper white, which the
+    # larger highlight_hold_max makes up for.
+    "highlight_hold_zone_offset": -1.05,
     # Auto Grade shadow hold: a partial shadow lift (never a burn) on Shadow Reach's tail past
     # its line plus the overshoot, capped at shadow_hold_max. 0 = off.
     "shadow_hold_strength": 0.40,
@@ -324,18 +325,24 @@ EXPOSURE_CONSTANTS: Dict[str, Any] = {
     "separation_damping_ref_spread": 0.35,
 }
 
-# What a version 1 edit prints with: a darker reference tone, and the Highlight Hold burn in the
-# Zone Density highlight zone.
-_TONE_1: Dict[str, float] = {
-    "assumed_anchor": 0.46,
-    "highlight_hold_zone_offset": EXPOSURE_CONSTANTS["zone_density_highlight_offset"],
+# What an edit of an older tone version prints with instead: a darker reference tone, and a smaller
+# Highlight Hold burn. Version 1 burns in the Zone Density highlight zone.
+_OLDER_TONES: Dict[int, Dict[str, float]] = {
+    1: {
+        "assumed_anchor": 0.46,
+        "highlight_hold_max": 0.5,
+        "highlight_hold_zone_offset": EXPOSURE_CONSTANTS["zone_density_highlight_offset"],
+    },
+    2: {"assumed_anchor": 0.55, "highlight_hold_max": 0.5, "highlight_hold_zone_offset": -0.85},
 }
 
 
 def print_constants(tone_version: int = TONE_VERSION) -> Dict[str, Any]:
     """EXPOSURE_CONSTANTS as an edit of *tone_version* prints with them; the shared dict itself for
     the current version."""
-    return EXPOSURE_CONSTANTS if tone_version >= TONE_VERSION else {**EXPOSURE_CONSTANTS, **_TONE_1}
+    if tone_version >= TONE_VERSION:
+        return EXPOSURE_CONSTANTS
+    return {**EXPOSURE_CONSTANTS, **_OLDER_TONES[max(tone_version, 1)]}
 
 
 # Auto Density / Auto Grade targets the user can retune (Set Targets dialog).

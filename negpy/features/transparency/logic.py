@@ -101,6 +101,8 @@ TRANSFER_CONSTANTS = {
     "transfer_baseline_ev": 0.7,
     # Softness of both knees, in density. Larger blends over a wider tonal span.
     "transfer_knee_width": 0.45,
+    # Largest Highlight Hold burn. The print's own cap goes with a zone that slides don't use.
+    "transfer_highlight_hold_max": 0.5,
 }
 
 
@@ -255,7 +257,7 @@ def transfer_auto_terms(
         if d_highlight < target:
             _sh_c, hi_c, k_zone = zone_geometry()
             w_hi = 1.0 - _fast_sigmoid(k_zone * (d_highlight - hi_c))
-            highlight_auto = min((target - d_highlight) / max(w_hi, 1e-6), float(EXPOSURE_CONSTANTS["highlight_hold_max"]))
+            highlight_auto = min((target - d_highlight) / max(w_hi, 1e-6), float(TRANSFER_CONSTANTS["transfer_highlight_hold_max"]))
 
     # Shadow Hold: a partial shadow-zone lift on the same tail as Shadow Reach. Never burns.
     shadow_auto = 0.0

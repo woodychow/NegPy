@@ -126,7 +126,7 @@ class TestCalibration(unittest.TestCase):
         .5, .75, 1."""
         x, out = _curve()
         idx = [0, 64, 128, 192, 256]
-        golden = [0.93, 0.849, 0.531, 0.233, 0.107]
+        golden = [0.932, 0.869, 0.577, 0.258, 0.115]
         for i, g in zip(idx, golden):
             self.assertAlmostEqual(out[i], g, delta=0.03, msg=f"x={x[i]:.2f}")
 

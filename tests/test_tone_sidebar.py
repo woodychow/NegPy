@@ -158,7 +158,7 @@ def test_print_density_range_matches_its_mirrors(qapp):
     assert (spin.minimum(), spin.maximum()) == DENSITY_RANGE == (pick.lo, pick.hi) == (-1.0, 3.0)
 
 
-@pytest.mark.parametrize("tone_version", [1, 2])
+@pytest.mark.parametrize("tone_version", [1, 2, 3])
 def test_auto_driven_sliders_show_what_prints(qapp, tone_version):
     from negpy.desktop.auto_sliders import shown_values
 

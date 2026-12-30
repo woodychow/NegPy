@@ -836,10 +836,8 @@ class TestTransferAutoTerms(unittest.TestCase):
 
     def test_highlight_hold_is_capped(self):
         exp = self._exp(auto_exposure=False, auto_normalize_contrast=True)
-        _, _, hl_auto, _ = transfer_auto_terms(exp, 0.0, 1.0, None, None, None, 1e-6)
-        from negpy.features.exposure.models import EXPOSURE_CONSTANTS
-
-        self.assertLessEqual(hl_auto, float(EXPOSURE_CONSTANTS["highlight_hold_max"]) + 1e-9)
+        _, _, hl_auto, _ = transfer_auto_terms(exp, 0.0, 1.0, None, None, None, -0.5)
+        self.assertEqual(hl_auto, 0.5)  # the print's own cap must not move it
 
     def test_shadow_hold_lifts_only_a_tail_past_its_start(self):
         exp = self._exp(auto_exposure=False, auto_normalize_contrast=True)
